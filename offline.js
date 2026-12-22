@@ -25,7 +25,16 @@
           db.createObjectStore('outbox', { keyPath: 'localId', autoIncrement: true });
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        // En iOS Safari el navegador puede cerrar la conexión al pasar a segundo plano.
+        db.onclose = () => { dbPromise = null; };
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => reject(req.error);
     });
     dbPromise.catch(() => {
@@ -82,6 +91,10 @@
         console.warn('outboxList', err);
         return [];
       }
+    },
+    async outboxCount() {
+      const result = await tx('outbox', 'readonly', (s) => s.count());
+      return Number(result) || 0;
     },
     async outboxDelete(localId) {
       return tx('outbox', 'readwrite', (s) => s.delete(localId));

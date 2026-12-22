@@ -46,6 +46,11 @@ function getSupabase() {
       autoRefreshToken: true,
       storageKey: 'bm-admin-auth',
     },
+    // La app ya gestiona reintentos desde la bandeja de salida y la píldora;
+    // evitar el backoff interno de supabase-js cuando el servidor no responde.
+    db: {
+      retry: false,
+    },
   });
   return supabaseClient;
 }
@@ -56,12 +61,25 @@ function getSupabase() {
 let isAdminAuthenticated = false;
 let isAuthenticating = false;
 
+function actualizarAvisoPendientesLogin() {
+  const aviso = document.getElementById('login-pendientes-aviso');
+  const texto = document.getElementById('login-pendientes-texto');
+  if (!aviso || !texto) return;
+  const mostrar = pendientesCount > 0;
+  aviso.classList.toggle('hidden', !mostrar);
+  aviso.classList.toggle('flex', mostrar);
+  if (mostrar) {
+    texto.textContent = `Tienes ${pendientesCount} registro(s) sin enviar guardados en este teléfono. No se perderán al iniciar sesión.`;
+  }
+}
+
 function showLoginScreen(errorMessage = '', showRetry = false) {
   isAdminAuthenticated = false;
   isAuthenticating = false;
   const pantallaLogin = document.getElementById('pantalla-login');
   if (pantallaLogin) pantallaLogin.classList.remove('hidden');
 
+  actualizarAvisoPendientesLogin();
   setLoginError(errorMessage, showRetry);
 
   const passInput = document.getElementById('login-password');
@@ -144,8 +162,14 @@ async function handleLoginSubmit(event) {
       const msg = error.message || '';
       if (/invalid login credentials|invalid credentials/i.test(msg)) {
         setLoginError('Correo o contraseña incorrectos.');
-      } else if (/failed to fetch|networkerror|load failed/i.test(msg)) {
-        setLoginError('Sin conexión. Revisa tu internet e intenta de nuevo.', true);
+      } else if (isNetworkError(error)) {
+        marcarEstadoServidor(false);
+        setLoginError(
+          navigator.onLine
+            ? 'Tu teléfono tiene internet, pero el servidor no responde. Intenta de nuevo más tarde.'
+            : 'Sin conexión a internet. Revisa tu señal e intenta de nuevo.',
+          true
+        );
       } else {
         setLoginError(formatFriendlyError(error, 'Error al iniciar sesión.'));
       }
@@ -163,7 +187,13 @@ async function handleLoginSubmit(event) {
     if (!resAdmin.ok) {
       // Error de red o timeout en el RPC: NO cerrar sesión, permitir reintento
       isAuthenticating = false;
-      setLoginError('No se pudo verificar tu acceso. Revisa tu conexión e intenta de nuevo.', true);
+      if (isNetworkError(resAdmin.error)) marcarEstadoServidor(false);
+      setLoginError(
+        navigator.onLine
+          ? 'No se pudo verificar tu acceso porque el servidor no responde. Intenta de nuevo más tarde.'
+          : 'No se pudo verificar tu acceso. Revisa tu conexión a internet e intenta de nuevo.',
+        true
+      );
       return;
     }
 
@@ -187,20 +217,42 @@ async function handleLoginSubmit(event) {
 }
 
 async function handleLogout() {
-  const pendientes = await contarPendientes();
-  if (pendientes > 0) {
+  let pendientes = 0;
+  let errorContando = false;
+  try {
+    pendientes = await contarPendientesEstricto();
+  } catch (err) {
+    errorContando = true;
+    console.warn('No se pudo verificar la bandeja de salida antes de salir:', err);
+  }
+
+  let confirmarBorrarPendientes = false;
+  if (errorContando) {
     const ok = confirm(
-      `Tienes ${pendientes} registro(s) guardados en este teléfono que todavía NO se envían.\n\n` +
-        'Si cierras sesión se perderán. ¿Cerrar sesión de todos modos?'
+      'No se pudo comprobar si hay registros pendientes por enviar en este teléfono.\n\n' +
+        'Se cerrará sesión sin borrar la bandeja de salida. ¿Continuar?'
     );
     if (!ok) return;
+  } else if (pendientes > 0) {
+    const ok = confirm(
+      `Tienes ${pendientes} registro(s) guardados en este teléfono que todavía NO se envían.\n\n` +
+        'Si cierras sesión y confirmas, se perderán. ¿Cerrar sesión y borrar los pendientes?'
+    );
+    if (!ok) return;
+    confirmarBorrarPendientes = true;
   }
+
   try {
-    await getSupabase().auth.signOut({ scope: navigator.onLine ? 'global' : 'local' });
+    await getSupabase().auth.signOut({
+      scope: getEstadoConexion() === 'online' ? 'global' : 'local',
+    });
   } catch (err) {
     console.warn('signOut error:', err);
   } finally {
-    await borrarDatosLocales();
+    await borrarDatosLocales({
+      limpiarPendientes: confirmarBorrarPendientes,
+      esperadosPendientes: confirmarBorrarPendientes ? pendientes : null,
+    });
     showLoginScreen();
   }
 }
@@ -220,13 +272,26 @@ async function onAdminAuthenticated() {
 }
 
 async function checkInitialAdminSession() {
+  await contarPendientes();
+  updateEstadoConexion();
   try {
     const { data, error } = await getSupabase().auth.getSession();
     if (error || !data?.session?.user) {
-      // Sin internet el token vencido no se puede renovar: si este teléfono ya
-      // fue verificado como admin, se entra en modo sin conexión con los datos guardados.
-      if ((!navigator.onLine || isNetworkError(error)) && puedeEntrarSinConexion()) {
+      // Sin internet o servidor inaccesible el token vencido no se puede renovar:
+      // si este teléfono ya fue verificado como admin, se entra con la copia local.
+      const fallaRed = !navigator.onLine || isNetworkError(error);
+      if (fallaRed && navigator.onLine) marcarEstadoServidor(false);
+      if (fallaRed && puedeEntrarSinConexion()) {
         await onAdminAuthenticated();
+        return;
+      }
+      if (fallaRed) {
+        showLoginScreen(
+          navigator.onLine
+            ? 'Tu teléfono tiene internet, pero el servidor no responde. Intenta de nuevo más tarde.'
+            : 'Sin conexión a internet. Revisa tu señal e intenta de nuevo.',
+          true
+        );
         return;
       }
       showLoginScreen();
@@ -236,16 +301,24 @@ async function checkInitialAdminSession() {
     // Verificar si la sesión existente pertenece a un administrador
     const resAdmin = await verifyEsAdmin();
     if (!resAdmin.ok) {
-      // Falla de red: NO hacer signOut para no expulsar al usuario
+      // Falla de red: NO hacer signOut para no expulsar al usuario ni perder la bandeja
       console.warn('Fallo de red al verificar sesión admin existente:', resAdmin.error);
-      if (isNetworkError(resAdmin.error) && puedeEntrarSinConexion()) {
+      const fallaRed = isNetworkError(resAdmin.error);
+      if (fallaRed && navigator.onLine) marcarEstadoServidor(false);
+      if (fallaRed && puedeEntrarSinConexion()) {
         await onAdminAuthenticated();
         return;
       }
-      showLoginScreen('No se pudo verificar tu acceso. Revisa tu conexión.', true);
+      showLoginScreen(
+        navigator.onLine
+          ? 'Tu teléfono tiene internet, pero el servidor no responde. Intenta de nuevo más tarde.'
+          : 'No se pudo verificar tu acceso. Revisa tu conexión a internet.',
+        true
+      );
       return;
     }
 
+    marcarEstadoServidor(true);
     if (!resAdmin.esAdmin) {
       await getSupabase().auth.signOut();
       showLoginScreen('Esta cuenta no tiene acceso al panel.');
@@ -255,7 +328,13 @@ async function checkInitialAdminSession() {
     await onAdminAuthenticated();
   } catch (err) {
     console.error('checkInitialAdminSession error:', err);
-    showLoginScreen('No se pudo verificar tu acceso. Revisa tu conexión.', true);
+    if (isNetworkError(err) && navigator.onLine) marcarEstadoServidor(false);
+    showLoginScreen(
+      navigator.onLine
+        ? 'No se pudo verificar tu acceso porque el servidor no responde.'
+        : 'No se pudo verificar tu acceso. Revisa tu conexión.',
+      true
+    );
   }
 }
 
@@ -287,12 +366,20 @@ function setupAuthListeners() {
           const resAdmin = await verifyEsAdmin();
           if (!resAdmin.ok) {
             isAuthenticating = false;
-            if (isNetworkError(resAdmin.error) && puedeEntrarSinConexion()) {
+            const fallaRed = isNetworkError(resAdmin.error);
+            if (fallaRed && navigator.onLine) marcarEstadoServidor(false);
+            if (fallaRed && puedeEntrarSinConexion()) {
               await onAdminAuthenticated();
             } else {
-              showLoginScreen('No se pudo verificar tu acceso. Revisa tu conexión.', true);
+              showLoginScreen(
+                navigator.onLine
+                  ? 'No se pudo verificar tu acceso porque el servidor no responde.'
+                  : 'No se pudo verificar tu acceso. Revisa tu conexión.',
+                true
+              );
             }
           } else if (resAdmin.esAdmin) {
+            marcarEstadoServidor(true);
             await onAdminAuthenticated();
           } else {
             isAuthenticating = false;
@@ -334,16 +421,51 @@ async function fetchPerfilesAdmin() {
 // ============================================
 const ADMIN_VERIFICADO_KEY = 'bm-admin-verificado';
 const SUPABASE_AUTH_KEY = 'bm-admin-auth';
+// Debe coincidir con FOTOS_CACHE en sw.js
+const FOTOS_CACHE_NAME = 'bettermancera-fotos-v1';
+const MAX_FOTOS_CACHE = 400;
 let mostrandoCopiaLocal = false;
 let copiaLocalGuardadaEn = null;
+let servidorInaccesible = false;
 let pendientesCount = 0;
 let sincronizando = false;
+let outboxPhotoUrls = new Map();
+
+function getEstadoConexion() {
+  if (!navigator.onLine) return 'sin_internet';
+  if (servidorInaccesible) return 'sin_servidor';
+  return 'online';
+}
+
+function marcarEstadoServidor(disponible) {
+  const estadoPrevio = getEstadoConexion();
+  servidorInaccesible = !disponible;
+  const estadoNuevo = getEstadoConexion();
+  updateEstadoConexion();
+  if (disponible && estadoPrevio !== 'online' && estadoNuevo === 'online') {
+    reintentarFotosFallidas();
+  }
+}
 
 function isNetworkError(err) {
   if (!err) return !navigator.onLine;
   if (!navigator.onLine) return true;
-  const msg = `${err.name || ''} ${err.message || ''} ${err.details || ''} ${err}`;
-  return /failed to fetch|networkerror|network error|load failed|network request failed|fetch failed|err_internet|err_network|timed? ?out|aborted/i.test(msg);
+  const name = String(err.name || '');
+  const status = Number(err.status || err.statusCode || 0);
+  if (name === 'AuthRetryableFetchError') return true;
+  if (status === 0 && /fetch|network|load failed|timeout|abort/i.test(`${err.message || ''} ${err}`)) return true;
+  if ((status >= 502 && status <= 504) || (status >= 520 && status <= 530)) return true;
+  const msg = `${name} ${err.message || ''} ${err.details || ''} ${err}`;
+  return /failed to fetch|networkerror|network error|load failed|network request failed|fetch failed|err_internet|err_network|err_name_not_resolved|nxdomain|enotfound|econnrefused|econnreset|etimedout|timed? ?out|aborted|dns/i.test(msg);
+}
+
+function isDefinitiveClientError(err) {
+  if (!err || isNetworkError(err)) return false;
+  const status = Number(err.status || err.statusCode || 0);
+  if (status >= 400 && status < 500) return true;
+  // PostgREST suele devolver códigos SQLSTATE/PGRST en error.code sin status HTTP
+  const code = String(err.code || '');
+  return /^(22|23|42|PGRST)\w+$/i.test(code);
 }
 
 function getStoredSessionUserId() {
@@ -379,18 +501,41 @@ function puedeEntrarSinConexion() {
   }
 }
 
-async function borrarDatosLocales() {
+async function borrarDatosLocales({ limpiarPendientes = false, esperadosPendientes = null } = {}) {
   try {
     localStorage.removeItem(ADMIN_VERIFICADO_KEY);
   } catch (err) {
     /* noop */
   }
+  revokeOutboxPhotoUrls();
   movimientosServidor = [];
   asociadosServidor = [];
   await window.BMStore?.cacheClear();
-  await window.BMStore?.outboxClear().catch(() => {});
-  pendientesCount = 0;
+  if (limpiarPendientes === true) {
+    try {
+      const actual = await contarPendientesEstricto();
+      if (esperadosPendientes === null || actual === esperadosPendientes) {
+        await window.BMStore?.outboxClear();
+        pendientesCount = 0;
+      } else {
+        pendientesCount = actual;
+      }
+    } catch (err) {
+      console.warn('No se pudo limpiar la bandeja de salida de forma segura:', err);
+    }
+  } else {
+    await contarPendientes();
+  }
   updateEstadoConexion();
+}
+
+async function contarPendientesEstricto() {
+  if (!window.BMStore) return 0;
+  const count = typeof window.BMStore.outboxCount === 'function'
+    ? await window.BMStore.outboxCount()
+    : (await window.BMStore.outboxList()).length;
+  pendientesCount = count;
+  return count;
 }
 
 async function contarPendientes() {
@@ -400,10 +545,14 @@ async function contarPendientes() {
 }
 
 function requiereInternet(accion) {
-  if (navigator.onLine) return true;
+  const estado = getEstadoConexion();
+  if (estado === 'online') return true;
+  const encabezado = estado === 'sin_servidor'
+    ? `El servidor no responde en este momento; no se puede ${accion}.`
+    : `Necesitas internet para ${accion}.`;
   alert(
-    `Necesitas internet para ${accion}.\n\n` +
-      'Sin internet sí puedes registrar pedidos, pagos y asociados nuevos: se guardan en el teléfono y se envían solos al volver la señal.'
+    `${encabezado}\n\n` +
+      'Sí puedes registrar pedidos, pagos y asociados nuevos: se guardan en el teléfono y se envían solos cuando el servidor vuelva a responder.'
   );
   return false;
 }
@@ -424,47 +573,90 @@ function updateEstadoConexion() {
   const texto = document.getElementById('estado-conexion-texto');
   if (!pill || !icono || !texto) return;
 
-  const offline = !navigator.onLine;
-  const visible = offline || pendientesCount > 0 || mostrandoCopiaLocal || sincronizando;
+  const estado = getEstadoConexion();
+  const offline = estado === 'sin_internet';
+  const sinServidor = estado === 'sin_servidor';
+  const visible = offline || sinServidor || pendientesCount > 0 || mostrandoCopiaLocal || sincronizando;
   pill.classList.toggle('hidden', !visible);
   pill.classList.toggle('flex', visible);
-  if (!visible) return;
+  if (!visible) {
+    texto.textContent = '';
+    return;
+  }
 
   const porEnviar = pendientesCount > 0 ? `${pendientesCount} por enviar` : '';
+  const setPillTexto = (linea1, linea2 = '') => {
+    if (linea2) {
+      texto.innerHTML = `<span class="block" style="font-size:0.625rem;opacity:0.9;">${escapeHtml(linea1)}</span><span class="block" style="font-size:0.6875rem;">${escapeHtml(linea2)}</span>`;
+    } else {
+      texto.textContent = linea1;
+    }
+  };
   icono.classList.toggle('animate-spin', sincronizando);
   if (sincronizando) {
     icono.textContent = 'sync';
-    texto.textContent = 'Enviando...';
+    setPillTexto('Enviando...', porEnviar);
     pill.style.background = '#E0F7FB';
     pill.style.color = '#00667A';
-  } else if (offline || mostrandoCopiaLocal) {
+  } else if (offline) {
+    icono.textContent = 'wifi_off';
+    setPillTexto('Sin internet', porEnviar);
+    pill.style.background = '#FEF3C7';
+    pill.style.color = '#92400E';
+  } else if (sinServidor) {
     icono.textContent = 'cloud_off';
-    texto.textContent = porEnviar || 'Sin internet';
+    setPillTexto('Sin servidor', porEnviar);
+    pill.style.background = '#FFEDD5';
+    pill.style.color = '#9A3412';
+  } else if (mostrandoCopiaLocal) {
+    icono.textContent = 'cloud_off';
+    setPillTexto(porEnviar ? 'Copia local' : 'Copia guardada', porEnviar);
     pill.style.background = '#FEF3C7';
     pill.style.color = '#92400E';
   } else {
     icono.textContent = 'cloud_upload';
-    texto.textContent = porEnviar;
+    setPillTexto(porEnviar);
     pill.style.background = '#FFFFFF';
     pill.style.color = '#00667A';
   }
-  pill.title = mostrandoCopiaLocal
-    ? `Mostrando datos guardados ${formatHaceCuanto(copiaLocalGuardadaEn)}`
-    : '';
+
+  let detalle = texto.textContent;
+  if (offline) detalle = 'Sin conexión a internet en el teléfono.';
+  else if (sinServidor) detalle = 'Hay internet en el teléfono, pero el servidor no responde.';
+  if (mostrandoCopiaLocal && copiaLocalGuardadaEn) {
+    detalle += ` Datos guardados ${formatHaceCuanto(copiaLocalGuardadaEn)}.`;
+  }
+  if (porEnviar) detalle += ` ${porEnviar}.`;
+  pill.title = detalle.trim();
+  pill.setAttribute('aria-label', detalle.trim());
 }
 
-function onEstadoConexionClick() {
+function mostrarAlertaSinServidor() {
+  const guardado = copiaLocalGuardadaEn ? `\nDatos guardados ${formatHaceCuanto(copiaLocalGuardadaEn)}.` : '';
+  alert(
+    'Tu teléfono sí tiene internet, pero el servidor no responde en este momento.' +
+      guardado +
+      (pendientesCount > 0 ? `\n${pendientesCount} registro(s) siguen seguros en el teléfono y esperando para enviarse.` : '') +
+      '\n\nPuedes seguir registrando pedidos y pagos. Se enviarán solos cuando el servidor vuelva a estar disponible.'
+  );
+}
+
+async function onEstadoConexionClick() {
+  if (sincronizando) {
+    showSuccessToast('Enviando registros pendientes, espera un momento...', { icon: 'sync', duration: 2500 });
+    return;
+  }
   if (!navigator.onLine) {
     const guardado = copiaLocalGuardadaEn ? `\nDatos guardados ${formatHaceCuanto(copiaLocalGuardadaEn)}.` : '';
     alert(
       'Estás sin internet.' +
         guardado +
-        (pendientesCount > 0 ? `\n${pendientesCount} registro(s) esperando para enviarse.` : '') +
+        (pendientesCount > 0 ? `\n${pendientesCount} registro(s) siguen seguros en el teléfono y esperando para enviarse.` : '') +
         '\n\nPuedes seguir registrando pedidos y pagos. Se enviarán solos cuando vuelva la señal.'
     );
     return;
   }
-  sincronizarPendientes({ forzarRecarga: true });
+  await sincronizarPendientes({ forzarRecarga: true, manual: true });
 }
 
 function blobToFile(blob, name) {
@@ -472,26 +664,120 @@ function blobToFile(blob, name) {
   return new File([blob], name || `foto-${Date.now()}.jpg`, { type: blob.type || 'image/jpeg' });
 }
 
+async function guardarFotoEnCache(url, blob) {
+  if (!('caches' in window) || !url || !blob) return;
+  try {
+    const cache = await caches.open(FOTOS_CACHE_NAME);
+    const response = new Response(blob, {
+      status: 200,
+      headers: { 'Content-Type': blob.type || 'image/jpeg' },
+    });
+    await cache.put(url, response);
+    const keys = await cache.keys();
+    if (keys.length > MAX_FOTOS_CACHE) {
+      await Promise.all(keys.slice(0, keys.length - MAX_FOTOS_CACHE).map((k) => cache.delete(k)));
+    }
+  } catch (err) {
+    console.warn('No se pudo guardar foto recién subida en caché:', err);
+  }
+}
+
+function aplicarFiltroCampo(query, column, value) {
+  if (value === null || value === undefined || value === '') {
+    return query.is(column, null);
+  }
+  return query.eq(column, value);
+}
+
+function buildMatchQuery(item) {
+  const selectCols = item.table === 'movimientos'
+    ? 'id, array_urls_fotos, url_foto, created_at'
+    : 'id, url_ine, created_at';
+  let query = getSupabase().from(item.table).select(selectCols).order('id', { ascending: false }).limit(200);
+  const p = item.payload || {};
+  if (item.table === 'movimientos') {
+    query = query.eq('cliente', p.cliente).eq('tipo', p.tipo).eq('monto', p.monto);
+    query = aplicarFiltroCampo(query, 'descripcion', p.descripcion);
+    query = aplicarFiltroCampo(query, 'fecha', p.fecha);
+    query = aplicarFiltroCampo(query, 'hora', p.hora);
+  } else {
+    query = query.eq('nombre_nuevo', p.nombre_nuevo);
+    query = aplicarFiltroCampo(query, 'telefono', p.telefono);
+    query = aplicarFiltroCampo(query, 'correo', p.correo);
+    query = aplicarFiltroCampo(query, 'recomendador', p.recomendador);
+  }
+  return query;
+}
+
+async function obtenerCoincidencias(item) {
+  const { data, error } = await buildMatchQuery(item);
+  if (error) throw error;
+  return data || [];
+}
+
+function filaTieneUrlFoto(row, table, url) {
+  if (!row || !url) return false;
+  if (table === 'movimientos') {
+    if (row.url_foto === url) return true;
+    return Array.isArray(row.array_urls_fotos) && row.array_urls_fotos.includes(url);
+  }
+  return row.url_ine === url;
+}
+
 // Busca si un registro ya llegó al servidor (p. ej. se insertó pero la
 // respuesta se perdió al cortarse la señal) para no duplicarlo al reintentar.
-async function registroYaExiste(item) {
+// Prioridad:
+// 1) Si tiene fotos subidas, la URL generada es única por registro.
+// 2) Si tiene snapshot previo al insert (knownIds), solo cuenta una fila NUEVA
+//    que no existía antes de intentar este insert. Así dos pedidos idénticos
+//    encolados se envían los dos sin perder ninguno.
+// 3) Respaldo para items antiguos de la bandeja guardados antes de este cambio.
+async function registroYaExiste(item, claimedLegacyIds = null) {
   if (!item.insertIntentadoEn) return false;
-  const desde = new Date(item.insertIntentadoEn - 2 * 60 * 1000).toISOString();
-  let query = getSupabase().from(item.table).select('id').gte('created_at', desde).limit(1);
-  if (item.table === 'movimientos') {
-    query = query.eq('cliente', item.payload.cliente).eq('tipo', item.payload.tipo).eq('monto', item.payload.monto);
-  } else {
-    query = query.eq('nombre_nuevo', item.payload.nombre_nuevo);
+  const rows = await obtenerCoincidencias(item);
+
+  const uploadedUrls = Array.isArray(item.uploadedUrls) ? item.uploadedUrls.filter(Boolean) : [];
+  if (uploadedUrls.length > 0) {
+    return rows.some((row) => filaTieneUrlFoto(row, item.table, uploadedUrls[0]));
   }
-  const { data, error } = await query;
-  if (error) throw error;
-  return (data || []).length > 0;
+
+  if (item.preInsertSnapshot) {
+    const knownSet = new Set(Array.isArray(item.knownIds) ? item.knownIds : []);
+    const knownMaxId = Number(item.knownMaxId) || 0;
+    const truncated = Boolean(item.knownTruncated);
+    return rows.some((row) => {
+      if (knownSet.has(row.id)) return false;
+      if (truncated && Number(row.id) <= knownMaxId) return false;
+      return true;
+    });
+  }
+
+  // Compatibilidad con registros ya guardados en teléfonos sin preInsertSnapshot
+  const desdeMs = item.insertIntentadoEn - 2 * 60 * 1000;
+  const baseServidor = item.table === 'movimientos' ? movimientosServidor : asociadosServidor;
+  const idsAnteriores = new Set(
+    (baseServidor || [])
+      .filter((r) => {
+        const ts = r.created_at ? new Date(r.created_at).getTime() : 0;
+        return ts && ts < desdeMs;
+      })
+      .map((r) => r.id)
+  );
+  const coincidencia = rows.find((row) => {
+    const ts = row.created_at ? new Date(row.created_at).getTime() : 0;
+    if (!ts || ts < desdeMs) return false;
+    if (idsAnteriores.has(row.id)) return false;
+    if (claimedLegacyIds && claimedLegacyIds.has(row.id)) return false;
+    return true;
+  });
+  if (coincidencia && claimedLegacyIds) claimedLegacyIds.add(coincidencia.id);
+  return Boolean(coincidencia);
 }
 
 // Sube las fotos que falten y crea el registro. Si el item viene de la
 // bandeja de salida, guarda el progreso para no volver a subir fotos.
-async function enviarRegistro(item, { persistir = false } = {}) {
-  if (await registroYaExiste(item)) return;
+async function enviarRegistro(item, { persistir = false, claimedLegacyIds = null } = {}) {
+  if (await registroYaExiste(item, claimedLegacyIds)) return { yaExistia: true };
 
   item.uploadedUrls = item.uploadedUrls || [];
   while (item.photos && item.photos.length > 0) {
@@ -509,14 +795,34 @@ async function enviarRegistro(item, { persistir = false } = {}) {
     payload.array_urls_fotos = [...(payload.array_urls_fotos || []), ...item.uploadedUrls];
   }
 
+  if (!item.preInsertSnapshot) {
+    const prevRows = await obtenerCoincidencias(item);
+    item.knownIds = prevRows.map((r) => r.id);
+    item.knownMaxId = prevRows.reduce((max, r) => Math.max(max, Number(r.id) || 0), 0);
+    item.knownTruncated = prevRows.length >= 200;
+    item.preInsertSnapshot = true;
+  }
   item.insertIntentadoEn = Date.now();
   if (persistir) await window.BMStore.outboxPut(item);
+
   const { error } = await getSupabase().from(item.table).insert(payload);
-  if (error) throw error;
+  if (error) {
+    if (isDefinitiveClientError(error)) {
+      item.insertIntentadoEn = null;
+      item.preInsertSnapshot = false;
+      item.knownIds = undefined;
+      item.knownMaxId = undefined;
+      item.knownTruncated = undefined;
+      if (persistir) await window.BMStore.outboxPut(item);
+    }
+    throw error;
+  }
+  return { yaExistia: false };
 }
 
 // Punto único para crear registros. Intenta enviarlo ya; si no hay señal,
-// lo guarda en el teléfono. Devuelve { enCola: boolean }.
+// el servidor no responde o ya hay registros pendientes para esa tabla,
+// lo guarda en el teléfono (orden FIFO). Devuelve { enCola: boolean }.
 async function guardarRegistro({ table, payload, files = [], bucket = STORAGE_BUCKET, photoField = 'array_urls_fotos' }) {
   const photos = [];
   for (const file of files) {
@@ -525,59 +831,121 @@ async function guardarRegistro({ table, payload, files = [], bucket = STORAGE_BU
   }
   const item = { table, payload, photos, bucket, photoField, uploadedUrls: [] };
 
-  if (navigator.onLine) {
+  let hayPendientesMismaTabla = false;
+  if (window.BMStore) {
+    const pendientes = await window.BMStore.outboxList();
+    hayPendientesMismaTabla = pendientes.some((it) => it.table === table);
+  }
+
+  if (navigator.onLine && !servidorInaccesible && !hayPendientesMismaTabla) {
     try {
       await enviarRegistro(item);
+      marcarEstadoServidor(true);
       return { enCola: false };
     } catch (err) {
       if (!isNetworkError(err)) throw err;
-      console.warn('Sin red al guardar; se guarda en el teléfono:', err);
+      if (navigator.onLine) marcarEstadoServidor(false);
+      console.warn('Sin conexión con el servidor al guardar; se guarda en el teléfono:', err);
     }
   }
 
   if (!window.BMStore) throw new Error('No se pudo guardar sin internet en este navegador.');
   await window.BMStore.outboxAdd(item);
-  await contarPendientes();
   await rebuildDatosConPendientes();
   updateEstadoConexion();
+  if (hayPendientesMismaTabla && getEstadoConexion() === 'online') {
+    sincronizarPendientes();
+  }
   return { enCola: true };
 }
 
 function toastGuardadoEnTelefono() {
-  showSuccessToast('Sin internet: guardado en el teléfono. Se enviará solo.', { duration: 4500, icon: 'cloud_off' });
+  const msg = getEstadoConexion() === 'sin_servidor'
+    ? 'Servidor no disponible: guardado en el teléfono. Se enviará solo.'
+    : 'Sin internet: guardado en el teléfono. Se enviará solo.';
+  showSuccessToast(msg, {
+    duration: 4500,
+    icon: getEstadoConexion() === 'sin_servidor' ? 'cloud_off' : 'wifi_off',
+  });
 }
 
-async function sincronizarPendientes({ forzarRecarga = false } = {}) {
-  if (sincronizando || !navigator.onLine || !isAdminAuthenticated || !window.BMStore) return;
+async function sincronizarPendientes({ forzarRecarga = false, manual = false } = {}) {
+  if (sincronizando) {
+    if (manual) showSuccessToast('Enviando registros pendientes, espera un momento...', { icon: 'sync', duration: 2500 });
+    return;
+  }
+  if (!navigator.onLine) {
+    updateEstadoConexion();
+    if (manual) {
+      showSuccessToast('Sin internet. Tus registros siguen guardados.', { icon: 'wifi_off', duration: 3000 });
+    }
+    return;
+  }
+  if (!isAdminAuthenticated || !window.BMStore) {
+    if (manual) {
+      showSuccessToast('Inicia sesión para sincronizar con el servidor.', { icon: 'lock', duration: 3000 });
+    }
+    return;
+  }
+
   const items = await window.BMStore.outboxList();
   pendientesCount = items.length;
   if (items.length === 0) {
     updateEstadoConexion();
-    if (forzarRecarga || mostrandoCopiaLocal) await Promise.all([fetchMovimientos(), fetchAsociados()]);
+    if (forzarRecarga || mostrandoCopiaLocal || servidorInaccesible) {
+      await Promise.all([fetchMovimientos(), fetchAsociados()]);
+      if (manual) {
+        if (servidorInaccesible) {
+          mostrarAlertaSinServidor();
+        } else {
+          showSuccessToast('Conectado al servidor. Datos actualizados.', { icon: 'cloud_done' });
+        }
+      }
+    } else if (manual) {
+      showSuccessToast('Todo al día. No hay registros pendientes.', { icon: 'cloud_done' });
+    }
     return;
   }
 
   // Renueva el token si venció mientras no había señal.
-  const { data: sessionData, error: sessionError } = await getSupabase().auth.getSession();
+  let sessionData = null;
+  let sessionError = null;
+  try {
+    const res = await getSupabase().auth.getSession();
+    sessionData = res?.data || null;
+    sessionError = res?.error || null;
+  } catch (err) {
+    sessionError = err;
+  }
   if (sessionError || !sessionData?.session) {
-    if (!isNetworkError(sessionError)) {
-      showLoginScreen(`Inicia sesión para enviar ${items.length} registro(s) guardados en el teléfono.`);
+    if (isNetworkError(sessionError)) {
+      if (navigator.onLine) marcarEstadoServidor(false);
+      updateEstadoConexion();
+      if (manual) mostrarAlertaSinServidor();
+      return;
     }
+    showLoginScreen(`Inicia sesión para enviar ${items.length} registro(s) guardados en el teléfono.`);
     return;
   }
 
   sincronizando = true;
   updateEstadoConexion();
   let enviados = 0;
+  let cortoPorRed = false;
   const errores = [];
+  const claimedLegacyIds = new Set();
   try {
     for (const item of items) {
       try {
-        await enviarRegistro(item, { persistir: true });
+        await enviarRegistro(item, { persistir: true, claimedLegacyIds });
         await window.BMStore.outboxDelete(item.localId);
         enviados++;
       } catch (err) {
-        if (isNetworkError(err)) break; // se cortó otra vez: reintentar después
+        if (isNetworkError(err)) {
+          cortoPorRed = true;
+          if (navigator.onLine) marcarEstadoServidor(false);
+          break; // se cortó otra vez: reintentar después
+        }
         console.error('No se pudo enviar registro pendiente:', err, item);
         item.ultimoError = formatFriendlyError(err, 'Error al enviar');
         item.intentos = (item.intentos || 0) + 1;
@@ -585,16 +953,23 @@ async function sincronizarPendientes({ forzarRecarga = false } = {}) {
         errores.push(item);
       }
     }
+    if (!cortoPorRed) {
+      marcarEstadoServidor(true);
+    }
   } finally {
     sincronizando = false;
-    await contarPendientes();
+    await rebuildDatosConPendientes();
     updateEstadoConexion();
   }
 
-  if (enviados > 0 || forzarRecarga || mostrandoCopiaLocal) {
+  if (!cortoPorRed && (enviados > 0 || forzarRecarga || mostrandoCopiaLocal)) {
     await Promise.all([fetchMovimientos(), fetchAsociados()]);
   }
-  if (enviados > 0) showSuccessToast(`${enviados} registro(s) enviados`);
+  if (enviados > 0) showSuccessToast(`${enviados} registro(s) enviados`, { icon: 'cloud_done' });
+  if (cortoPorRed && manual) {
+    if (navigator.onLine) mostrarAlertaSinServidor();
+    else showSuccessToast('Se perdió el internet. Tus registros siguen guardados.', { icon: 'wifi_off', duration: 3500 });
+  }
   if (errores.length > 0) {
     alert(
       `${errores.length} registro(s) no se pudieron enviar y siguen guardados en el teléfono.\n\n` +
@@ -603,21 +978,74 @@ async function sincronizarPendientes({ forzarRecarga = false } = {}) {
   }
 }
 
+function revokeOutboxPhotoUrls(table = null) {
+  for (const [key, entry] of outboxPhotoUrls.entries()) {
+    if (table && entry.table !== table) continue;
+    entry.urls.forEach((url) => {
+      try { URL.revokeObjectURL(url); } catch {}
+    });
+    outboxPhotoUrls.delete(key);
+  }
+}
+
+function getOutboxBlobUrls(item) {
+  const photos = Array.isArray(item.photos) ? item.photos : [];
+  if (!photos.length) return [];
+  const urls = [];
+  photos.forEach((foto) => {
+    if (foto?.blob instanceof Blob) {
+      urls.push(URL.createObjectURL(foto.blob));
+    }
+  });
+  if (urls.length) {
+    outboxPhotoUrls.set(item.localId, { table: item.table, urls });
+  }
+  return urls;
+}
+
 // Registros en cola convertidos al formato de la tabla, para que cuenten en
 // saldos y listas mientras se envían. Usan id negativo para distinguirlos.
+// Incluye también las fotos locales (Blob) para que se vean antes de subir.
 function pendientesComoFilas(items, table) {
+  revokeOutboxPhotoUrls(table);
   return items
     .filter((it) => it.table === table)
-    .map((it) => ({
-      ...it.payload,
-      id: -it.localId,
-      created_at: new Date(it.createdAt || Date.now()).toISOString(),
-      array_urls_fotos: table === 'movimientos' ? [...(it.payload.array_urls_fotos || []), ...(it.uploadedUrls || [])] : undefined,
-      _pendiente: true,
-      _fotosPendientes: (it.photos || []).length,
-      _error: it.ultimoError || null,
-    }))
+    .map((it) => {
+      const blobUrls = getOutboxBlobUrls(it);
+      const uploadedUrls = Array.isArray(it.uploadedUrls) ? it.uploadedUrls.filter(Boolean) : [];
+      if (table === 'asociados') {
+        const ineUrl = uploadedUrls[0] || it.payload.url_ine || blobUrls[0] || null;
+        return {
+          ...it.payload,
+          id: -it.localId,
+          created_at: new Date(it.createdAt || Date.now()).toISOString(),
+          url_ine: ineUrl,
+          _pendiente: true,
+          _fotosPendientes: (it.photos || []).length,
+          _fotosLocales: blobUrls,
+          _error: it.ultimoError || null,
+        };
+      }
+      const urlsBase = Array.isArray(it.payload.array_urls_fotos) ? it.payload.array_urls_fotos : [];
+      return {
+        ...it.payload,
+        id: -it.localId,
+        created_at: new Date(it.createdAt || Date.now()).toISOString(),
+        array_urls_fotos: [...urlsBase, ...uploadedUrls, ...blobUrls],
+        _pendiente: true,
+        _fotosPendientes: (it.photos || []).length,
+        _fotosLocales: blobUrls,
+        _error: it.ultimoError || null,
+      };
+    })
     .reverse();
+}
+
+async function rebuildAsociadosConPendientes(items = null) {
+  const lista = items || (await window.BMStore?.outboxList()) || [];
+  pendientesCount = lista.length;
+  asociadosData = [...pendientesComoFilas(lista, 'asociados'), ...asociadosServidor];
+  renderAsociados();
 }
 
 async function rebuildDatosConPendientes() {
@@ -646,26 +1074,32 @@ async function descartarPendiente(idNegativo) {
 }
 
 function avisoPendiente() {
-  alert('Este registro está guardado en el teléfono y todavía no se envía.\nPodrás editarlo cuando se envíe (al volver el internet).');
+  alert('Este registro está guardado en el teléfono y todavía no se envía.\nPodrás editarlo cuando se envíe (cuando el servidor vuelva a responder).');
 }
 
 function initModoSinConexion() {
   document.getElementById('estado-conexion')?.addEventListener('click', onEstadoConexionClick);
   window.addEventListener('online', () => {
     updateEstadoConexion();
-    showSuccessToast('Volvió el internet', { icon: 'cloud_done' });
+    showSuccessToast('Conexión detectada. Comprobando servidor...', { icon: 'sync', duration: 2500 });
     sincronizarPendientes({ forzarRecarga: true });
   });
   window.addEventListener('offline', () => {
     updateEstadoConexion();
     showSuccessToast('Sin internet. Puedes seguir registrando; se enviará después.', { duration: 4500, icon: 'wifi_off' });
   });
-  // Reintento periódico por si el evento "online" no se dispara (pasa en algunos Android).
+  // Reintento periódico por si el evento "online" no se dispara o el servidor vuelve.
   setInterval(() => {
-    if (pendientesCount > 0 && navigator.onLine) sincronizarPendientes();
+    if (navigator.onLine && (pendientesCount > 0 || servidorInaccesible || mostrandoCopiaLocal)) {
+      sincronizarPendientes();
+    }
   }, 60 * 1000);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && navigator.onLine && (pendientesCount > 0 || mostrandoCopiaLocal)) {
+    if (
+      document.visibilityState === 'visible' &&
+      navigator.onLine &&
+      (pendientesCount > 0 || mostrandoCopiaLocal || servidorInaccesible)
+    ) {
       sincronizarPendientes();
     }
   });
@@ -934,30 +1368,276 @@ async function uploadToStorage(file, bucket = STORAGE_BUCKET) {
   if (error) throw error;
 
   const { data } = getSupabase().storage.from(bucket).getPublicUrl(fileName);
+  await guardarFotoEnCache(data.publicUrl, file);
   return data.publicUrl;
 }
 
 async function downloadImage(url, filename) {
+  if (!url) return;
   try {
+    if (String(url).startsWith('blob:')) {
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename || 'foto.jpg';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      return;
+    }
     const response = await fetch(url);
-    if (!response.ok) throw new Error('No se pudo descargar');
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectUrl;
-    link.download = filename;
+    link.download = filename || 'foto.jpg';
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(objectUrl);
-  } catch {
-    window.open(url, '_blank');
+    // Dar tiempo a iOS Safari para iniciar la descarga antes de revocar la URL.
+    setTimeout(() => {
+      try { URL.revokeObjectURL(objectUrl); } catch {}
+    }, 1500);
+  } catch (err) {
+    console.warn('No se pudo descargar la imagen:', url, err);
+    showSuccessToast('No se pudo descargar la foto: no está en caché ni responde el servidor.', {
+      icon: 'cloud_off',
+      duration: 4000,
+    });
   }
 }
 
-function photoActionsHtml(url, filename, compact = false) {
+let visorFotoEstado = { url: '', filename: 'foto.jpg', titulo: 'Foto', pendiente: false };
+
+function setVisorFotoVista(estado) {
+  const img = document.getElementById('visor-foto-img');
+  const cargando = document.getElementById('visor-foto-cargando');
+  const errorBtn = document.getElementById('visor-foto-error');
+  if (img) img.classList.toggle('hidden', estado !== 'ok');
+  if (cargando) {
+    cargando.classList.toggle('hidden', estado !== 'cargando');
+    cargando.classList.toggle('flex', estado === 'cargando');
+  }
+  if (errorBtn) {
+    errorBtn.classList.toggle('hidden', estado !== 'error');
+    errorBtn.classList.toggle('flex', estado === 'error');
+  }
+}
+
+function cargarImagenVisor(url) {
+  const img = document.getElementById('visor-foto-img');
+  if (!img || !url) {
+    setVisorFotoVista('error');
+    return;
+  }
+  setVisorFotoVista('cargando');
+  img.dataset.fotoSrc = url;
+  img.dataset.fotoFailed = '';
+  img.removeAttribute('src');
+  requestAnimationFrame(() => {
+    img.src = url;
+  });
+}
+
+function abrirVisorFoto(url, { titulo = 'Foto', filename = 'foto.jpg', pendiente = false } = {}) {
+  const modal = document.getElementById('modal-visor-foto');
+  if (!modal || !url) return;
+
+  visorFotoEstado = { url, filename: filename || 'foto.jpg', titulo: titulo || 'Foto', pendiente: Boolean(pendiente) };
+  const tituloEl = document.getElementById('visor-foto-titulo');
+  const badgeEl = document.getElementById('visor-foto-badge');
+  if (tituloEl) tituloEl.textContent = visorFotoEstado.titulo;
+  if (badgeEl) badgeEl.classList.toggle('hidden', !visorFotoEstado.pendiente);
+
+  modal.classList.remove('hidden');
+  modal.classList.add('flex');
+  document.body.style.overflow = 'hidden';
+  cargarImagenVisor(url);
+}
+
+function cerrarVisorFoto() {
+  const modal = document.getElementById('modal-visor-foto');
+  const img = document.getElementById('visor-foto-img');
+  if (!modal) return;
+  modal.classList.add('hidden');
+  modal.classList.remove('flex');
+  if (img) {
+    img.removeAttribute('src');
+    img.dataset.fotoSrc = '';
+    img.dataset.fotoFailed = '';
+  }
+  if (document.getElementById('modal-editar')?.classList.contains('hidden')) {
+    document.body.style.overflow = '';
+  }
+  visorFotoEstado = { url: '', filename: 'foto.jpg', titulo: 'Foto', pendiente: false };
+}
+
+function initVisorFoto() {
+  const modal = document.getElementById('modal-visor-foto');
+  const img = document.getElementById('visor-foto-img');
+  if (!modal) return;
+
+  document.getElementById('visor-foto-cerrar')?.addEventListener('click', cerrarVisorFoto);
+  document.getElementById('visor-foto-btn-cerrar')?.addEventListener('click', cerrarVisorFoto);
+  document.getElementById('visor-foto-descargar')?.addEventListener('click', () => {
+    downloadImage(visorFotoEstado.url, visorFotoEstado.filename);
+  });
+  document.getElementById('visor-foto-error')?.addEventListener('click', () => {
+    if (visorFotoEstado.url) cargarImagenVisor(visorFotoEstado.url);
+  });
+  modal.addEventListener('click', (event) => {
+    if (event.target === modal) cerrarVisorFoto();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !modal.classList.contains('hidden')) cerrarVisorFoto();
+  });
+  img?.addEventListener('load', () => {
+    if (img.getAttribute('src')) setVisorFotoVista('ok');
+  });
+  img?.addEventListener('error', () => {
+    if (img.getAttribute('src')) {
+      img.dataset.fotoFailed = '1';
+      setVisorFotoVista('error');
+    }
+  });
+}
+
+function esUrlFotoLocal(url, movOAsoc) {
+  if (!url) return false;
+  if (String(url).startsWith('blob:')) return true;
+  return Boolean(Array.isArray(movOAsoc?._fotosLocales) && movOAsoc._fotosLocales.includes(url));
+}
+
+function obtenerUrlsFotosMovimiento(mov) {
+  const seen = new Set();
+  const urls = [];
+  const agregar = (u) => {
+    const clean = typeof u === 'string' ? u.trim() : '';
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      urls.push(clean);
+    }
+  };
+  if (mov?.url_foto) agregar(mov.url_foto);
+  if (Array.isArray(mov?.array_urls_fotos)) mov.array_urls_fotos.forEach(agregar);
+  return urls;
+}
+
+function renderFotoThumbHtml({ url, alt, filename, titulo, wrapClass = 'w-12 h-12 rounded-lg', compact = true, pendiente = false }) {
+  const safeUrl = escapeHtml(url);
+  const safeAlt = escapeHtml(alt || 'Foto');
+  const safeFilename = escapeHtml(filename || 'foto.jpg');
+  const safeTitulo = escapeHtml(titulo || alt || 'Foto');
+  const fallbackContent = compact
+    ? `<span class="material-symbols-outlined text-[1rem]" style="color:#9A3412;">cloud_off</span><span class="font-bold leading-tight" style="color:#9A3412;font-size:0.5625rem;">Reintentar</span>`
+    : `<span class="material-symbols-outlined text-[1.5rem]" style="color:#9A3412;">cloud_off</span><span class="text-xs font-semibold px-2 text-center" style="color:#9A3412;">Foto no disponible, toca para reintentar</span>`;
+  const pendingBadge = pendiente
+    ? `<span class="absolute px-1 rounded font-bold" style="bottom:2px;right:2px;font-size:0.5625rem;background:#FEF3C7;color:#92400E;">Local</span>`
+    : '';
+
+  return `
+    <div class="foto-thumb-wrap relative overflow-hidden ${wrapClass}" style="background: #F3F4F6;">
+      <button type="button" class="btn-ver-foto block w-full h-full p-0 border-0 cursor-pointer" style="background: transparent;" data-url="${safeUrl}" data-filename="${safeFilename}" data-titulo="${safeTitulo}" data-pendiente="${pendiente ? '1' : '0'}" aria-label="Ver ${safeAlt}">
+        <img class="w-full h-full object-cover" src="${safeUrl}" alt="${safeAlt}" ${pendiente ? '' : 'loading="lazy" '}data-foto-img="1" data-foto-src="${safeUrl}">
+      </button>
+      <button type="button" class="foto-fallback btn-reintentar-foto hidden absolute inset-0 w-full h-full flex-col items-center justify-center gap-0.5 p-1 border-0 cursor-pointer text-center" style="background: #FFEDD5;" title="Foto no disponible, toca para reintentar" aria-label="Foto no disponible, toca para reintentar">
+        ${fallbackContent}
+      </button>
+      ${pendingBadge}
+    </div>
+  `;
+}
+
+function activarFallbackFoto(img) {
+  if (!img || img.dataset.fotoFailed === '1') return;
+  img.dataset.fotoFailed = '1';
+  const wrap = img.closest('.foto-thumb-wrap');
+  const openBtn = img.closest('.btn-ver-foto');
+  const fallback = wrap?.querySelector('.foto-fallback');
+  if (openBtn) openBtn.classList.add('hidden');
+  if (fallback) {
+    fallback.classList.remove('hidden');
+    fallback.classList.add('flex');
+  }
+}
+
+function ocultarFallbackFoto(img) {
+  if (!img) return;
+  img.dataset.fotoFailed = '';
+  const wrap = img.closest('.foto-thumb-wrap');
+  const openBtn = img.closest('.btn-ver-foto');
+  const fallback = wrap?.querySelector('.foto-fallback');
+  if (openBtn) openBtn.classList.remove('hidden');
+  if (fallback) {
+    fallback.classList.add('hidden');
+    fallback.classList.remove('flex');
+  }
+}
+
+function reintentarFotoElemento(img) {
+  if (!img) return;
+  const src = img.dataset.fotoSrc || img.getAttribute('src');
+  if (!src) return;
+  ocultarFallbackFoto(img);
+  img.removeAttribute('src');
+  requestAnimationFrame(() => {
+    img.src = src;
+  });
+}
+
+function reintentarFotosFallidas() {
+  document.querySelectorAll('img[data-foto-img="1"][data-foto-failed="1"]').forEach((img) => {
+    reintentarFotoElemento(img);
+  });
+  const visorModal = document.getElementById('modal-visor-foto');
+  const visorImg = document.getElementById('visor-foto-img');
+  if (visorModal && !visorModal.classList.contains('hidden') && visorImg?.dataset.fotoFailed === '1' && visorFotoEstado.url) {
+    cargarImagenVisor(visorFotoEstado.url);
+  }
+}
+
+function setupFotoEvents() {
+  // Los eventos error/load de <img> no burbujean: usamos fase de captura.
+  document.addEventListener('error', (event) => {
+    const target = event.target;
+    if (target instanceof HTMLImageElement && target.dataset.fotoImg === '1') {
+      activarFallbackFoto(target);
+    }
+  }, true);
+
+  document.addEventListener('load', (event) => {
+    const target = event.target;
+    if (target instanceof HTMLImageElement && target.dataset.fotoImg === '1') {
+      ocultarFallbackFoto(target);
+    }
+  }, true);
+
+  document.addEventListener('click', (event) => {
+    const retryBtn = event.target.closest('.btn-reintentar-foto');
+    if (retryBtn) {
+      event.preventDefault();
+      const wrap = retryBtn.closest('.foto-thumb-wrap');
+      const img = wrap?.querySelector('img[data-foto-img="1"]');
+      reintentarFotoElemento(img);
+      return;
+    }
+
+    const verBtn = event.target.closest('.btn-ver-foto');
+    if (verBtn) {
+      event.preventDefault();
+      abrirVisorFoto(verBtn.dataset.url, {
+        titulo: verBtn.dataset.titulo || 'Foto',
+        filename: verBtn.dataset.filename || 'foto.jpg',
+        pendiente: verBtn.dataset.pendiente === '1',
+      });
+    }
+  });
+}
+
+function photoActionsHtml(url, filename, compact = false, { titulo = 'Foto', pendiente = false } = {}) {
   const safeUrl = escapeHtml(url);
   const safeName = escapeHtml(filename);
+  const safeTitulo = escapeHtml(titulo);
   const btnClass = compact
     ? 'inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[0.75rem] font-semibold text-on-surface-variant hover:bg-surface-container-high transition-colors'
     : 'inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-[0.75rem] font-semibold hover:opacity-90 transition-opacity';
@@ -965,10 +1645,10 @@ function photoActionsHtml(url, filename, compact = false) {
 
   return `
     <div class="flex flex-wrap gap-1 ${compact ? '' : 'mt-1'}">
-      <a href="${safeUrl}" target="_blank" rel="noopener" class="${btnClass}" style="${btnStyle}">
+      <button type="button" class="${btnClass} btn-ver-foto" data-url="${safeUrl}" data-filename="${safeName}" data-titulo="${safeTitulo}" data-pendiente="${pendiente ? '1' : '0'}" style="${btnStyle}">
         <span class="material-symbols-outlined text-[1rem]">visibility</span>
         Ver
-      </a>
+      </button>
       <button type="button" class="${btnClass} btn-download" data-url="${safeUrl}" data-filename="${safeName}" style="${btnStyle}">
         <span class="material-symbols-outlined text-[1rem]">download</span>
         Descargar
@@ -2236,7 +2916,7 @@ function openRenameClienteGrupo(clienteNombre) {
     </div>
   `;
 
-  openModal('Renombrar: ' + escapeHtml(canonical), bodyHtml, async () => {
+  openModal('Renombrar: ' + canonical, bodyHtml, async () => {
     const nuevoNombre = document.getElementById('rename-nuevo-nombre')?.value.trim();
     if (!nuevoNombre) {
       alert('Escribe un nuevo nombre.');
@@ -2257,8 +2937,8 @@ function openRenameClienteGrupo(clienteNombre) {
     if (existe) {
       targetName = getCanonicalClienteNombre(existe);
       const confirmar = confirm(
-        escapeHtml(existe) + ' ya existe.\n\n' +
-        'Los ' + affected.length + ' movimientos de ' + escapeHtml(canonical) + ' se fusionaran con ' + escapeHtml(targetName) + '.\n\n' +
+        existe + ' ya existe.\n\n' +
+        'Los ' + affected.length + ' movimientos de ' + canonical + ' se fusionaran con ' + targetName + '.\n\n' +
         'Esto NO se puede deshacer.'
       );
       if (!confirmar) return;
@@ -2332,14 +3012,15 @@ function initModal() {
 function renderExistingPhotosHtml(urls, prefix) {
   if (!urls?.length) return '';
   return `<div class="flex flex-wrap gap-xs mb-sm">${urls
-    .map(
-      (url, i) => `
-      <div class="w-16 h-16 rounded-lg overflow-hidden bg-surface-container-high shrink-0">
-        <a href="${escapeHtml(url)}" target="_blank" rel="noopener">
-          <img class="w-full h-full object-cover" src="${escapeHtml(url)}" alt="Foto ${i + 1}">
-        </a>
-      </div>
-    `
+    .map((url, i) =>
+      renderFotoThumbHtml({
+        url,
+        alt: `Foto ${i + 1}`,
+        filename: `${prefix || 'foto'}-${i + 1}.jpg`,
+        titulo: `Foto ${i + 1}`,
+        wrapClass: 'w-16 h-16 rounded-lg shrink-0',
+        compact: true,
+      })
     )
     .join('')}</div>`;
 }
@@ -2631,11 +3312,15 @@ function openEditAsociado(id) {
         <label class="block font-label-md text-label-md text-on-surface-variant mb-xs">Foto INE actual</label>
         ${
           asociado.url_ine
-            ? `<div class="w-full h-32 rounded-lg overflow-hidden bg-surface-container-high mb-sm">
-                <a href="${escapeHtml(asociado.url_ine)}" target="_blank" rel="noopener">
-                  <img class="w-full h-full object-cover" src="${escapeHtml(asociado.url_ine)}" alt="INE">
-                </a>
-              </div>`
+            ? `<div class="mb-sm">${renderFotoThumbHtml({
+                url: asociado.url_ine,
+                alt: `INE de ${asociado.nombre_nuevo}`,
+                filename: `ine-${String(asociado.nombre_nuevo || 'asociado').replace(/\s+/g, '-')}.jpg`,
+                titulo: `INE - ${asociado.nombre_nuevo}`,
+                wrapClass: 'w-full h-32 rounded-lg',
+                compact: false,
+                pendiente: esUrlFotoLocal(asociado.url_ine, asociado),
+              })}</div>`
             : '<p class="text-outline font-label-md text-label-md mb-sm">Sin foto</p>'
         }
         <input accept="image/*" class="hidden" id="edit-foto-ine" type="file">
@@ -3022,26 +3707,31 @@ function renderMovimientoItem(mov) {
   const badgeText = esPedido ? '#00667A' : '#004d26';
   const esOnline = mov.origen === 'online';
   const esPagado = mov.tipo === 'pedido' && mov.estado === 'pagado';
-  const fotos = Array.isArray(mov.array_urls_fotos) ? mov.array_urls_fotos : [];
+  const fotos = obtenerUrlsFotosMovimiento(mov);
   const descripcion = mov.descripcion ? escapeHtml(mov.descripcion) : '';
 
   let fotosHtml = '';
-  if (mov.url_foto) {
-    fotosHtml = photoActionsHtml(mov.url_foto, `${mov.tipo}-${clienteSlug}.jpg`, true);
-  } else if (fotos.length) {
+  if (fotos.length) {
     fotosHtml = `<div class="flex gap-1.5 mt-2 overflow-x-auto pb-1">${fotos
-      .map(
-        (url, i) => `
+      .map((url, i) => {
+        const esLocal = esUrlFotoLocal(url, mov);
+        const filename = `${mov.tipo}-${clienteSlug}-${i + 1}.jpg`;
+        const titulo = `${tipoLabel} - ${mov.cliente} (${i + 1}/${fotos.length})`;
+        return `
           <div class="shrink-0">
-            <div class="w-12 h-12 rounded-lg overflow-hidden" style="background: #F3F4F6;">
-              <a href="${escapeHtml(url)}" target="_blank" rel="noopener">
-                <img class="w-full h-full object-cover" src="${escapeHtml(url)}" alt="Foto ${i + 1}" loading="lazy">
-              </a>
-            </div>
-            ${photoActionsHtml(url, `${mov.tipo}-${clienteSlug}-${i + 1}.jpg`, true)}
+            ${renderFotoThumbHtml({
+              url,
+              alt: `Foto ${i + 1}`,
+              filename,
+              titulo,
+              wrapClass: 'w-12 h-12 rounded-lg',
+              compact: true,
+              pendiente: esLocal,
+            })}
+            ${photoActionsHtml(url, filename, true, { titulo, pendiente: esLocal })}
           </div>
-        `
-      )
+        `;
+      })
       .join('')}</div>`;
   }
 
@@ -3144,7 +3834,7 @@ function getFotosPedidosCliente(clienteNombre, maxFotos = 12) {
     if (Array.isArray(m.array_urls_fotos)) list.push(...m.array_urls_fotos);
     list.forEach((u) => {
       const clean = typeof u === 'string' ? u.trim() : '';
-      if (clean && !seen.has(clean)) {
+      if (clean && !clean.startsWith('blob:') && !seen.has(clean)) {
         seen.add(clean);
         urls.push(clean);
       }
@@ -3490,8 +4180,7 @@ async function openShareClienteModal(clienteNombre) {
   const btnShare = document.getElementById('modal-compartir-btn-share');
 
   if (!modal) {
-    // Fallback si no está el modal en DOM
-    await shareClienteWhatsAppDirect(group);
+    window.open(`https://wa.me/?text=${encodeURIComponent(buildClienteWhatsAppText(group))}`, '_blank', 'noopener');
     return;
   }
 
@@ -3613,7 +4302,7 @@ async function executeShareFromModal() {
 
 // Fallback de compatibilidad
 async function shareClienteWhatsApp(clienteNombre) {
-  openShareClienteModal(clienteNombre);
+  return openShareClienteModal(clienteNombre);
 }
 
 function renderClientes() {
@@ -3714,16 +4403,19 @@ async function fetchMovimientos() {
     mostrandoCopiaLocal = false;
     copiaLocalGuardadaEn = Date.now();
     window.BMStore?.cacheSet('movimientos', movimientosServidor);
+    marcarEstadoServidor(true);
   } catch (err) {
     console.error(err);
+    const fallaRed = isNetworkError(err);
+    if (fallaRed && navigator.onLine) marcarEstadoServidor(false);
     const cached = await window.BMStore?.cacheGet('movimientos');
     if (!cached) {
-      renderEmptyState(
-        container,
-        isNetworkError(err)
-          ? 'Sin internet y todavía no hay datos guardados en este teléfono. Conéctate una vez para descargarlos.'
-          : 'Error al cargar movimientos.'
-      );
+      const msg = fallaRed
+        ? (navigator.onLine
+            ? 'Tu teléfono tiene internet, pero el servidor no responde y aún no hay datos guardados en este teléfono.'
+            : 'Sin internet y todavía no hay datos guardados en este teléfono. Conéctate una vez para descargarlos.')
+        : 'Error al cargar movimientos.';
+      renderEmptyState(container, msg);
       updateEstadoConexion();
       return;
     }
@@ -3874,10 +4566,10 @@ function getFilteredAsociados() {
   if (filtroAltasSaldo !== 'todos') {
     const groups = groupByCliente(movimientosData);
     const deudores = new Set(
-      groups.filter((g) => g.debe > 0).map((g) => g.cliente.toLowerCase())
+      groups.filter((g) => g.debe > 0.005).map((g) => normalizeClienteKey(g.cliente))
     );
     filtered = filtered.filter((asoc) => {
-      const esDeudor = deudores.has(asoc.nombre_nuevo.trim().toLowerCase());
+      const esDeudor = deudores.has(normalizeClienteKey(asoc.nombre_nuevo || ''));
       return filtroAltasSaldo === 'deudores' ? esDeudor : !esDeudor;
     });
   }
@@ -3942,14 +4634,22 @@ function renderAsociados() {
           </div>
           ${
             fotoUrl
-              ? `<div>
-                  <div class="w-full h-32 rounded-xl overflow-hidden" style="background: #F3F4F6;">
-                    <a href="${escapeHtml(fotoUrl)}" target="_blank" rel="noopener">
-                      <img class="w-full h-full object-cover" src="${escapeHtml(fotoUrl)}" alt="INE de ${nombre}" loading="lazy">
-                    </a>
-                  </div>
-                  ${photoActionsHtml(fotoUrl, fotoFilename)}
-                </div>`
+              ? (() => {
+                  const esLocal = esUrlFotoLocal(fotoUrl, asociado);
+                  const titulo = `INE - ${asociado.nombre_nuevo}`;
+                  return `<div>
+                    ${renderFotoThumbHtml({
+                      url: fotoUrl,
+                      alt: `INE de ${asociado.nombre_nuevo}`,
+                      filename: fotoFilename,
+                      titulo,
+                      wrapClass: 'w-full h-32 rounded-xl',
+                      compact: false,
+                      pendiente: esLocal,
+                    })}
+                    ${photoActionsHtml(fotoUrl, fotoFilename, false, { titulo, pendiente: esLocal })}
+                  </div>`;
+                })()
               : ''
           }
         </div>
@@ -3972,18 +4672,24 @@ async function fetchAsociados() {
 
     asociadosServidor = data || [];
     window.BMStore?.cacheSet('asociados', asociadosServidor);
+    marcarEstadoServidor(true);
   } catch (err) {
     console.error(err);
+    const fallaRed = isNetworkError(err);
+    if (fallaRed && navigator.onLine) marcarEstadoServidor(false);
     const cached = await window.BMStore?.cacheGet('asociados');
     if (!cached) {
-      renderEmptyState(container, isNetworkError(err) ? 'Sin internet: aún no hay asociados guardados en este teléfono.' : 'Error al cargar asociados.');
+      const msg = fallaRed
+        ? (navigator.onLine
+            ? 'El servidor no responde y aún no hay asociados guardados en este teléfono.'
+            : 'Sin internet: aún no hay asociados guardados en este teléfono.')
+        : 'Error al cargar asociados.';
+      renderEmptyState(container, msg);
       return;
     }
     asociadosServidor = cached.value || [];
   }
-  const pendientes = (await window.BMStore?.outboxList()) || [];
-  asociadosData = [...pendientesComoFilas(pendientes, 'asociados'), ...asociadosServidor];
-  renderAsociados();
+  await rebuildAsociadosConPendientes();
 }
 
 async function handleAltasSubmit(event) {
@@ -4341,12 +5047,23 @@ function renderPedidosSemanales() {
       const pedidosHtml = group.movimientos
         .map((mov) => {
           const desc = mov.descripcion ? escapeHtml(mov.descripcion) : '';
-          const fotos = Array.isArray(mov.array_urls_fotos) ? mov.array_urls_fotos : [];
+          const fotos = obtenerUrlsFotosMovimiento(mov);
           let fotosHtml = '';
-          if (mov.url_foto) {
-            fotosHtml = `<div class="flex gap-1.5 mt-1"><div class="w-10 h-10 rounded-lg overflow-hidden" style="background:#F3F4F6;"><a href="${escapeHtml(mov.url_foto)}" target="_blank" rel="noopener"><img class="w-full h-full object-cover" src="${escapeHtml(mov.url_foto)}" alt="Foto" loading="lazy"></a></div></div>`;
-          } else if (fotos.length) {
-            fotosHtml = `<div class="flex gap-1.5 mt-1">${fotos.slice(0, 4).map((url, i) => `<div class="w-10 h-10 rounded-lg overflow-hidden" style="background:#F3F4F6;"><a href="${escapeHtml(url)}" target="_blank" rel="noopener"><img class="w-full h-full object-cover" src="${escapeHtml(url)}" alt="Foto ${i + 1}" loading="lazy"></a></div>`).join('')}${fotos.length > 4 ? `<div class="w-10 h-10 rounded-lg flex items-center justify-center text-[0.75rem] font-bold" style="background:#E0F7FB;color:#00667A;">+${fotos.length - 4}</div>` : ''}</div>`;
+          if (fotos.length) {
+            fotosHtml = `<div class="flex gap-1.5 mt-1">${fotos
+              .slice(0, 4)
+              .map((url, i) =>
+                renderFotoThumbHtml({
+                  url,
+                  alt: `Foto ${i + 1}`,
+                  filename: `pedido-${escapeHtml(group.cliente).replace(/\s+/g, '-')}-${i + 1}.jpg`,
+                  titulo: `Pedido - ${group.cliente} (${i + 1}/${fotos.length})`,
+                  wrapClass: 'w-10 h-10 rounded-lg shrink-0',
+                  compact: true,
+                  pendiente: esUrlFotoLocal(url, mov),
+                })
+              )
+              .join('')}${fotos.length > 4 ? `<div class="w-10 h-10 rounded-lg flex items-center justify-center text-[0.75rem] font-bold shrink-0" style="background:#E0F7FB;color:#00667A;">+${fotos.length - 4}</div>` : ''}</div>`;
           }
 
           return `
@@ -4538,6 +5255,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   setupClienteAutocomplete();
   initModal();
+  initVisorFoto();
+  setupFotoEvents();
 
   setupFilterListeners({
     nombreId: 'filtro-clientes-nombre',

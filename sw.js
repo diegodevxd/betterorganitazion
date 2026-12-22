@@ -1,10 +1,12 @@
 // Service Worker: permite abrir y usar el panel sin internet.
 // Sube CACHE_VERSION cada vez que cambies la lista APP_SHELL o archivos de vendor/.
-const CACHE_VERSION = 'v7';
+const CACHE_VERSION = 'v8';
 const SHELL_CACHE = `bettermancera-shell-${CACHE_VERSION}`;
+// Debe coincidir con FOTOS_CACHE_NAME en app.js (no borrar al actualizar SHELL_CACHE).
 const FOTOS_CACHE = 'bettermancera-fotos-v1';
 const MAX_FOTOS = 400;
 const NETWORK_TIMEOUT_MS = 4000;
+const FOTO_TIMEOUT_MS = 8000;
 
 const APP_SHELL = [
   './',
@@ -66,10 +68,22 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-function fetchConTimeout(request, ms) {
+function fetchConTimeout(request, ms, options) {
+  const hasAbort = typeof AbortController === 'function';
+  const controller = hasAbort ? new AbortController() : null;
+  const fetchOpts = controller
+    ? { ...(options || {}), signal: controller.signal }
+    : options;
+
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timeout')), ms);
-    fetch(request).then(
+    const timer = setTimeout(() => {
+      if (controller) {
+        try { controller.abort(); } catch {}
+      }
+      reject(new Error('timeout'));
+    }, ms);
+    const promise = fetchOpts ? fetch(request, fetchOpts) : fetch(request);
+    promise.then(
       (res) => {
         clearTimeout(timer);
         resolve(res);
@@ -116,19 +130,24 @@ async function recortarCacheFotos(cache) {
 
 // Fotos de Supabase: se piden en modo CORS (Storage lo permite) para poder
 // guardarlas sin el sobrecosto de las respuestas "opacas".
+// Si la red/DNS falla no se reintenta a ciegas: devuelve Response.error() para
+// que la UI muestre el marcador de foto no disponible de inmediato.
 async function fotoCachePrimero(request) {
   const cache = await caches.open(FOTOS_CACHE);
   const cached = await cache.match(request.url);
   if (cached) return cached;
   try {
-    const response = await fetch(request.url, { mode: 'cors', credentials: 'omit' });
+    const response = await fetchConTimeout(request.url, FOTO_TIMEOUT_MS, {
+      mode: 'cors',
+      credentials: 'omit',
+    });
     if (response.ok) {
       await cache.put(request.url, response.clone());
-      recortarCacheFotos(cache);
+      recortarCacheFotos(cache).catch(() => {});
     }
     return response;
   } catch (err) {
-    return fetch(request);
+    return Response.error();
   }
 }
 
