@@ -431,6 +431,7 @@ let mostrandoCopiaLocal = false;
 let copiaLocalGuardadaEn = null;
 let servidorInaccesible = false;
 let pendientesCount = 0;
+let pendientesConError = 0;
 let sincronizando = false;
 let outboxPhotoUrls = new Map();
 // Fotos de INE descargadas con sesión de admin (solo en memoria, nunca en caché persistente).
@@ -809,6 +810,11 @@ function updateEstadoConexion() {
     setPillTexto(porEnviar ? 'Copia local' : 'Copia guardada', porEnviar);
     pill.style.background = '#FEF3C7';
     pill.style.color = '#92400E';
+  } else if (pendientesConError > 0) {
+    icono.textContent = 'error';
+    setPillTexto(`${pendientesConError} con error`, porEnviar);
+    pill.style.background = '#FEE2E2';
+    pill.style.color = '#991B1B';
   } else {
     icono.textContent = 'cloud_upload';
     setPillTexto(porEnviar);
@@ -1136,6 +1142,10 @@ async function enviarRegistro(item, { persistir = false, claimedLegacyIds = null
         // No mutar actual si falló el guardado de progreso: se reintentará seguro sin perder ni duplicar.
         throw marcarErrorEtapa(err, 'progreso');
       }
+    } else {
+      // Propagar progreso al objeto original por si falla una foto siguiente o el insert
+      // y guardarRegistro lo guarda en la bandeja sin perder fotos ya subidas.
+      Object.assign(item, siguienteEstado);
     }
     actual = siguienteEstado;
   }
@@ -1206,6 +1216,7 @@ async function guardarRegistro({ table, payload, files = [], bucket = STORAGE_BU
   const item = { table, payload, photos, bucket, photoField, uploadedUrls: [] };
 
   let hayPendientesMismaTabla = false;
+  let motivoCola = '';
   if (window.BMStore) {
     const pendientes = await window.BMStore.outboxList();
     hayPendientesMismaTabla = pendientes.some((it) => it.table === table);
@@ -1215,20 +1226,33 @@ async function guardarRegistro({ table, payload, files = [], bucket = STORAGE_BU
     try {
       await enviarRegistro(item);
       marcarEstadoServidor(true);
-      return { enCola: false };
+      return { enCola: false, motivo: '' };
     } catch (err) {
       if (!isNetworkError(err)) throw err;
+      const info = resumirErrorTecnico(err);
+      item.ultimoError = info.detalle;
+      item.ultimaEtapa = info.etapa;
+      item.ultimoDetalle = info.linea;
+      item.intentos = (item.intentos || 0) + 1;
       // Si el insert ya se intentó y se perdió la respuesta, siempre guardar en la
       // bandeja con su snapshot previo para conciliar sin duplicar ni perder el pedido.
       if (item.insertIntentadoEn) {
+        motivoCola = 'reintento';
         console.warn('Respuesta perdida tras intentar insert; se guarda en bandeja para conciliar:', err);
       } else {
         const servidorVivo = await comprobarServidorDisponible();
-        if (servidorVivo) throw err;
-        if (navigator.onLine) marcarEstadoServidor(false);
-        console.warn('Sin conexión con el servidor al guardar; se guarda en el teléfono:', err);
+        if (servidorVivo) {
+          motivoCola = 'reintento';
+          console.warn('Fallo pasajero al guardar con servidor activo; se guarda en bandeja para reintentar:', err);
+        } else {
+          if (navigator.onLine) marcarEstadoServidor(false);
+          motivoCola = navigator.onLine ? 'sin_servidor' : 'sin_internet';
+          console.warn('Sin conexión con el servidor al guardar; se guarda en el teléfono:', err);
+        }
       }
     }
+  } else if (hayPendientesMismaTabla && getEstadoConexion() === 'online') {
+    motivoCola = 'cola';
   }
 
   if (!window.BMStore) throw new Error('No se pudo guardar sin internet en este navegador.');
@@ -1238,16 +1262,24 @@ async function guardarRegistro({ table, payload, files = [], bucket = STORAGE_BU
   if (hayPendientesMismaTabla && getEstadoConexion() === 'online') {
     sincronizarPendientes();
   }
-  return { enCola: true };
+  return { enCola: true, motivo: motivoCola || getEstadoConexion() };
 }
 
-function toastGuardadoEnTelefono() {
-  const msg = getEstadoConexion() === 'sin_servidor'
+function toastGuardadoEnTelefono(motivo = '') {
+  const tipo = motivo || getEstadoConexion();
+  if (tipo === 'reintento' || tipo === 'cola') {
+    const msg = tipo === 'cola'
+      ? 'Hay envíos pendientes: guardado en el teléfono para enviarse en orden.'
+      : 'No se pudo enviar ahora: guardado en el teléfono para reintentar.';
+    showSuccessToast(msg, { duration: 4500, icon: 'cloud_upload' });
+    return;
+  }
+  const msg = tipo === 'sin_servidor'
     ? 'Servidor no disponible: guardado en el teléfono. Se enviará solo.'
     : 'Sin internet: guardado en el teléfono. Se enviará solo.';
   showSuccessToast(msg, {
     duration: 4500,
-    icon: getEstadoConexion() === 'sin_servidor' ? 'cloud_off' : 'wifi_off',
+    icon: tipo === 'sin_servidor' ? 'cloud_off' : 'wifi_off',
   });
 }
 
@@ -1394,7 +1426,7 @@ async function sincronizarPendientes({ forzarRecarga = false, manual = false } =
       );
     }
   }
-  if (errores.length > 0 && (manual || enviados === 0 || errores.some((e) => e.fotoIlegible))) {
+  if (errores.length > 0 && manual) {
     const primero = errores[0];
     const tieneIlegible = errores.some((e) => e.fotoIlegible);
     const nota = tieneIlegible
@@ -1405,8 +1437,12 @@ async function sincronizarPendientes({ forzarRecarga = false, manual = false } =
         `${errores.length} registro(s) tuvieron un error.\n${nota}\n\n` +
         `Detalle: ${primero.ultimoDetalle || primero.ultimoError}`
     );
-  } else if (enviados > 0 && errores.length > 0) {
-    showSuccessToast(`${enviados} enviados · ${faltan} pendientes`, { icon: 'cloud_upload', duration: 4000 });
+  } else if (errores.length > 0 && (enviados > 0 || errores.some((e) => e.fotoIlegible))) {
+    const tieneIlegible = errores.some((e) => e.fotoIlegible);
+    const msg = tieneIlegible
+      ? `${enviados > 0 ? `${enviados} enviados · ` : ''}${faltan} pendientes (foto ilegible)`
+      : `${enviados} enviados · ${faltan} pendientes`;
+    showSuccessToast(msg, { icon: 'cloud_upload', duration: 4000 });
   }
 }
 
@@ -1481,6 +1517,7 @@ function pendientesComoFilas(items, table) {
 async function rebuildAsociadosConPendientes(items = null) {
   const lista = items || (await window.BMStore?.outboxList()) || [];
   pendientesCount = lista.length;
+  pendientesConError = lista.filter((it) => Boolean(it.ultimoError || it.ultimoDetalle || it.fotoIlegible)).length;
   asociadosData = [...pendientesComoFilas(lista, 'asociados'), ...asociadosServidor];
   podarIneCacheMemoria();
   renderAsociados();
@@ -1489,6 +1526,7 @@ async function rebuildAsociadosConPendientes(items = null) {
 async function rebuildDatosConPendientes({ podarIne = true } = {}) {
   const items = (await window.BMStore?.outboxList()) || [];
   pendientesCount = items.length;
+  pendientesConError = items.filter((it) => Boolean(it.ultimoError || it.ultimoDetalle || it.fotoIlegible)).length;
   movimientosData = [...pendientesComoFilas(items, 'movimientos'), ...movimientosServidor];
   asociadosData = [...pendientesComoFilas(items, 'asociados'), ...asociadosServidor];
   if (podarIne) podarIneCacheMemoria();
@@ -3787,11 +3825,11 @@ async function saveNuevoMovimientoCliente(cliente, tipo) {
     payload.hora = document.getElementById('nuevo-mov-hora')?.value || null;
   }
 
-  const { enCola } = await guardarRegistro({ table: 'movimientos', payload, files });
+  const { enCola, motivo } = await guardarRegistro({ table: 'movimientos', payload, files });
 
   closeModal();
   if (enCola) {
-    toastGuardadoEnTelefono();
+    toastGuardadoEnTelefono(motivo);
     return;
   }
   await fetchMovimientos();
@@ -5042,7 +5080,7 @@ async function handlePedidoSubmit(event) {
   if (btn) setButtonLoading(btn, true);
 
   try {
-    const { enCola } = await guardarRegistro({
+    const { enCola, motivo } = await guardarRegistro({
       table: 'movimientos',
       payload: {
         cliente,
@@ -5062,7 +5100,7 @@ async function handlePedidoSubmit(event) {
     updatePedidoFechaInfo();
 
     if (enCola) {
-      toastGuardadoEnTelefono();
+      toastGuardadoEnTelefono(motivo);
       return;
     }
     await fetchMovimientos();
@@ -5105,7 +5143,7 @@ async function handlePagoSubmit(event) {
   if (btn) setButtonLoading(btn, true);
 
   try {
-    const { enCola } = await guardarRegistro({
+    const { enCola, motivo } = await guardarRegistro({
       table: 'movimientos',
       payload: {
         cliente,
@@ -5126,7 +5164,7 @@ async function handlePagoSubmit(event) {
     clearFilePreview('preview-pago', 'dropzone-pago', 'Subir Comprobantes');
 
     if (enCola) {
-      toastGuardadoEnTelefono();
+      toastGuardadoEnTelefono(motivo);
       return;
     }
     await fetchMovimientos();
@@ -5303,7 +5341,7 @@ async function handleAltasSubmit(event) {
   if (btn) setButtonLoading(btn, true);
 
   try {
-    const { enCola } = await guardarRegistro({
+    const { enCola, motivo } = await guardarRegistro({
       table: 'asociados',
       payload: {
         nombre_nuevo: nombre,
@@ -5322,7 +5360,7 @@ async function handleAltasSubmit(event) {
     clearFilePreview('preview-ine', 'dropzone-ine', 'Subir Identificación');
 
     if (enCola) {
-      toastGuardadoEnTelefono();
+      toastGuardadoEnTelefono(motivo);
       return;
     }
     await fetchAsociados();
