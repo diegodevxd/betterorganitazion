@@ -83,6 +83,9 @@
     async outboxPut(item) {
       return tx('outbox', 'readwrite', (s) => s.put(item));
     },
+    async outboxGet(localId) {
+      return tx('outbox', 'readonly', (s) => s.get(localId));
+    },
     async outboxList() {
       try {
         const items = await tx('outbox', 'readonly', (s) => s.getAll());
