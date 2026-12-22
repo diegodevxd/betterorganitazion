@@ -1,6 +1,6 @@
 // Service Worker: permite abrir y usar el panel sin internet.
 // Sube CACHE_VERSION cada vez que cambies la lista APP_SHELL o archivos de vendor/.
-const CACHE_VERSION = 'v9';
+const CACHE_VERSION = 'v10';
 const SHELL_CACHE = `bettermancera-shell-${CACHE_VERSION}`;
 // Debe coincidir con FOTOS_CACHE_NAME en app.js (no borrar al actualizar SHELL_CACHE).
 const FOTOS_CACHE = 'bettermancera-fotos-v1';

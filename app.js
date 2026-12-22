@@ -557,14 +557,101 @@ function marcarEstadoServidor(disponible) {
 
 function isNetworkError(err) {
   if (!err) return !navigator.onLine;
-  if (!navigator.onLine) return true;
+  if (err.fotoIlegible) return false;
   const name = String(err.name || '');
+  if (/^(NotReadableError|InvalidStateError|EncodingError|QuotaExceededError|DataCloneError)$/i.test(name)) {
+    return false;
+  }
+  if (!navigator.onLine) return true;
   const status = Number(err.status || err.statusCode || 0);
   if (name === 'AuthRetryableFetchError') return true;
   if (status === 0 && /fetch|network|load failed|timeout|abort/i.test(`${err.message || ''} ${err}`)) return true;
   if ((status >= 502 && status <= 504) || (status >= 520 && status <= 530)) return true;
   const msg = `${name} ${err.message || ''} ${err.details || ''} ${err}`;
   return /failed to fetch|networkerror|network error|load failed|network request failed|fetch failed|err_internet|err_network|err_name_not_resolved|nxdomain|enotfound|econnrefused|econnreset|etimedout|timed? ?out|aborted|dns/i.test(msg);
+}
+
+const ETIQUETAS_ETAPA = {
+  sesion: 'sesión',
+  consulta: 'consulta',
+  foto: 'foto',
+  insercion: 'inserción',
+  progreso: 'guardado local',
+};
+
+function marcarErrorEtapa(err, etapa, extra = {}) {
+  const error = err instanceof Error ? err : new Error(err?.message || String(err || 'Error desconocido'));
+  if (!error._etapa) error._etapa = etapa;
+  if (err && typeof err === 'object') {
+    if (error.status == null && err.status != null) error.status = err.status;
+    if (error.statusCode == null && err.statusCode != null) error.statusCode = err.statusCode;
+    if (error.code == null && err.code != null) error.code = err.code;
+    if (error.details == null && err.details != null) error.details = err.details;
+  }
+  Object.assign(error, extra);
+  return error;
+}
+
+function sanitizarMensajeTecnico(texto) {
+  let s = String(texto || '').replace(/\s+/g, ' ').trim();
+  // Quitar URLs completas y tokens para no filtrar datos ni credenciales en capturas.
+  s = s.replace(/https?:\/\/\S+/gi, '[url]');
+  s = s.replace(/bearer\s+\S+/gi, 'Bearer [oculto]');
+  if (s.length > 140) s = `${s.slice(0, 137)}...`;
+  return s || 'Error sin detalle';
+}
+
+function resumirErrorTecnico(err, etapaFallback = 'insercion') {
+  const etapaKey = err?._etapa || etapaFallback;
+  const etapa = ETIQUETAS_ETAPA[etapaKey] || etapaKey;
+  const name = err?.name && err.name !== 'Error' ? `${err.name}: ` : '';
+  const status = Number(err?.status || err?.statusCode || 0);
+  const code = err?.code ? ` (${err.code})` : '';
+  const statusTxt = status > 0 ? `HTTP ${status}${code} - ` : (err?.code ? `${err.code}: ` : '');
+  const baseMsg = err?.message || String(err || 'Error desconocido');
+  const detalle = sanitizarMensajeTecnico(`${statusTxt}${name}${baseMsg}`);
+  return { etapaKey, etapa, detalle, linea: `[${etapa}] ${detalle}` };
+}
+
+// Sonda ligera con límite de tiempo para no declarar el servidor caído por un
+// "Load failed" aislado (por ejemplo al subir un Blob de IndexedDB en iOS WebKit).
+async function comprobarServidorDisponible(timeoutMs = 5000) {
+  if (!navigator.onLine) return false;
+  if (!SUPABASE_URL || !SUPABASE_KEY) return false;
+  const hasAbort = typeof AbortController === 'function';
+  const controller = hasAbort ? new AbortController() : null;
+  let timer = null;
+  try {
+    const headers = { apikey: SUPABASE_KEY };
+    try {
+      const raw = localStorage.getItem(SUPABASE_AUTH_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      const token = parsed?.access_token || parsed?.currentSession?.access_token;
+      if (token) headers.Authorization = `Bearer ${token}`;
+    } catch {}
+    const fetchPromise = fetch(`${SUPABASE_URL}/rest/v1/movimientos?select=id&limit=1`, {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined,
+    });
+    const res = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (controller) {
+          try { controller.abort(); } catch {}
+        }
+        reject(new Error('timeout'));
+      }, timeoutMs);
+      fetchPromise.then(resolve, reject);
+    });
+    const status = Number(res.status || 0);
+    // Cualquier respuesta HTTP no-gateway indica que el servidor SÍ responde.
+    return !(status >= 502 && status <= 504) && !(status >= 520 && status <= 530);
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function isDefinitiveClientError(err) {
@@ -740,12 +827,17 @@ function updateEstadoConexion() {
   pill.setAttribute('aria-label', detalle.trim());
 }
 
-function mostrarAlertaSinServidor() {
+function mostrarAlertaSinServidor({ enviados = null, pendientes = pendientesCount, detalle = '' } = {}) {
   const guardado = copiaLocalGuardadaEn ? `\nDatos guardados ${formatHaceCuanto(copiaLocalGuardadaEn)}.` : '';
+  const resumen = enviados !== null
+    ? `Enviados: ${enviados} · Pendientes: ${pendientes}\n\n`
+    : '';
   alert(
-    'Tu teléfono sí tiene internet, pero el servidor no responde en este momento.' +
+    resumen +
+      'Tu teléfono sí tiene internet, pero el servidor no responde en este momento.' +
       guardado +
-      (pendientesCount > 0 ? `\n${pendientesCount} registro(s) siguen seguros en el teléfono y esperando para enviarse.` : '') +
+      (pendientes > 0 ? `\n${pendientes} registro(s) siguen seguros en el teléfono y esperando para enviarse.` : '') +
+      (detalle ? `\nDetalle: ${detalle}` : '') +
       '\n\nPuedes seguir registrando pedidos y pagos. Se enviarán solos cuando el servidor vuelva a estar disponible.'
   );
 }
@@ -771,6 +863,113 @@ async function onEstadoConexionClick() {
 function blobToFile(blob, name) {
   if (blob instanceof File) return blob;
   return new File([blob], name || `foto-${Date.now()}.jpg`, { type: blob.type || 'image/jpeg' });
+}
+
+function extensionDesdeMime(mime) {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('png')) return 'png';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('heic')) return 'heic';
+  if (m.includes('heif')) return 'heif';
+  if (m.includes('gif')) return 'gif';
+  return 'jpg';
+}
+
+function normalizarNombreArchivo(name, mime) {
+  const base = String(name || '').trim();
+  if (base && base.includes('.')) return base;
+  return `foto-${Date.now()}.${extensionDesdeMime(mime)}`;
+}
+
+async function leerBytesDeBlob(blob) {
+  if (typeof blob.arrayBuffer === 'function') {
+    try {
+      return await blob.arrayBuffer();
+    } catch (err) {
+      // Respaldo para WebKit/Safari cuando blob.arrayBuffer() falla sobre Blobs de IndexedDB.
+      if (typeof FileReader !== 'function') throw err;
+    }
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error('No se pudo leer la foto con FileReader'));
+    reader.onabort = () => reject(new Error('Lectura de foto cancelada'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+// Convierte cualquier foto de la bandeja (formato nuevo { buffer, type, name }
+// o formato v9 { blob, name }) en una copia fresca en memoria lista para fetch.
+// Nunca reutiliza el handle Blob de IndexedDB al subir.
+async function leerFotoEnMemoria(foto) {
+  try {
+    let rawBuffer = null;
+    let type = '';
+    let name = '';
+
+    if (foto && foto.buffer instanceof ArrayBuffer) {
+      rawBuffer = foto.buffer;
+      type = foto.type || 'image/jpeg';
+      name = foto.name || '';
+    } else if (foto && ArrayBuffer.isView(foto.buffer)) {
+      rawBuffer = foto.buffer.buffer.slice(foto.buffer.byteOffset, foto.buffer.byteOffset + foto.buffer.byteLength);
+      type = foto.type || 'image/jpeg';
+      name = foto.name || '';
+    } else if (foto && foto.blob instanceof Blob) {
+      type = foto.blob.type || foto.type || 'image/jpeg';
+      name = foto.name || foto.blob.name || '';
+      rawBuffer = await leerBytesDeBlob(foto.blob);
+    } else if (foto instanceof Blob) {
+      type = foto.type || 'image/jpeg';
+      name = foto.name || '';
+      rawBuffer = await leerBytesDeBlob(foto);
+    } else {
+      throw new Error('Formato de foto no válido en la bandeja');
+    }
+
+    if (!rawBuffer || rawBuffer.byteLength === 0) {
+      throw new Error('La foto guardada está vacía (0 bytes)');
+    }
+
+    // Copiar los bytes a un Uint8Array independiente en RAM.
+    const bytes = new Uint8Array(rawBuffer.byteLength);
+    bytes.set(new Uint8Array(rawBuffer));
+    const mimeType = type || 'image/jpeg';
+    const fileName = normalizarNombreArchivo(name, mimeType);
+    const freshFile = new File([bytes], fileName, { type: mimeType });
+    return { file: freshFile, bytes, type: mimeType, name: fileName };
+  } catch (err) {
+    throw marcarErrorEtapa(
+      new Error(`No se pudo leer la foto del teléfono (${err?.name || 'Error'}: ${err?.message || err})`),
+      'foto',
+      { fotoIlegible: true, cause: err }
+    );
+  }
+}
+
+async function prepararFotoParaBandeja(file) {
+  const compressed = await compressImage(file);
+  const type = compressed.type || file.type || 'image/jpeg';
+  const name = normalizarNombreArchivo(compressed.name || file.name, type);
+  const buffer = await leerBytesDeBlob(compressed);
+  const copy = new Uint8Array(buffer.byteLength);
+  copy.set(new Uint8Array(buffer));
+  return { buffer: copy.buffer, type, name };
+}
+
+function crearBlobParaVistaFoto(foto) {
+  if (!foto) return null;
+  if (foto.buffer instanceof ArrayBuffer && foto.buffer.byteLength > 0) {
+    return new Blob([foto.buffer], { type: foto.type || 'image/jpeg' });
+  }
+  if (ArrayBuffer.isView(foto.buffer) && foto.buffer.byteLength > 0) {
+    return new Blob([foto.buffer], { type: foto.type || 'image/jpeg' });
+  }
+  if (foto.blob instanceof Blob) {
+    return foto.blob;
+  }
+  return null;
 }
 
 async function guardarFotoEnCache(url, blob, bucket = STORAGE_BUCKET) {
@@ -821,9 +1020,13 @@ function buildMatchQuery(item) {
 }
 
 async function obtenerCoincidencias(item) {
-  const { data, error } = await buildMatchQuery(item);
-  if (error) throw error;
-  return data || [];
+  try {
+    const { data, error } = await buildMatchQuery(item);
+    if (error) throw error;
+    return data || [];
+  } catch (err) {
+    throw marcarErrorEtapa(err, 'consulta');
+  }
 }
 
 function filaTieneUrlFoto(row, table, url) {
@@ -885,48 +1088,109 @@ async function registroYaExiste(item, claimedLegacyIds = null) {
   return Boolean(coincidencia);
 }
 
-// Sube las fotos que falten y crea el registro. Si el item viene de la
-// bandeja de salida, guarda el progreso para no volver a subir fotos.
+// Sube las fotos que falten (una a la vez, copiando bytes a memoria) y crea el
+// registro. Si viene de la bandeja de salida, guarda el progreso tras cada foto
+// y vuelve a leer el registro de IndexedDB para no reutilizar handles antiguos.
 async function enviarRegistro(item, { persistir = false, claimedLegacyIds = null } = {}) {
-  if (await registroYaExiste(item, claimedLegacyIds)) return { yaExistia: true };
-
-  item.uploadedUrls = item.uploadedUrls || [];
-  while (item.photos && item.photos.length > 0) {
-    const foto = item.photos[0];
-    const url = await uploadToStorage(blobToFile(foto.blob, foto.name), item.bucket);
-    item.uploadedUrls.push(url);
-    item.photos.shift();
-    if (persistir) await window.BMStore.outboxPut(item);
+  let actual = item;
+  if (persistir && actual.localId != null && typeof window.BMStore?.outboxGet === 'function') {
+    const fresco = await window.BMStore.outboxGet(actual.localId);
+    if (fresco) actual = fresco;
   }
 
-  const payload = { ...item.payload };
-  if (item.photoField === 'url_ine') {
-    payload.url_ine = item.uploadedUrls[0] || payload.url_ine || null;
-  } else {
-    payload.array_urls_fotos = [...(payload.array_urls_fotos || []), ...item.uploadedUrls];
-  }
+  if (await registroYaExiste(actual, claimedLegacyIds)) return { yaExistia: true };
 
-  if (!item.preInsertSnapshot) {
-    const prevRows = await obtenerCoincidencias(item);
-    item.knownIds = prevRows.map((r) => r.id);
-    item.knownMaxId = prevRows.reduce((max, r) => Math.max(max, Number(r.id) || 0), 0);
-    item.knownTruncated = prevRows.length >= 200;
-    item.preInsertSnapshot = true;
-  }
-  item.insertIntentadoEn = Date.now();
-  if (persistir) await window.BMStore.outboxPut(item);
-
-  const { error } = await getSupabase().from(item.table).insert(payload);
-  if (error) {
-    if (isDefinitiveClientError(error)) {
-      item.insertIntentadoEn = null;
-      item.preInsertSnapshot = false;
-      item.knownIds = undefined;
-      item.knownMaxId = undefined;
-      item.knownTruncated = undefined;
-      if (persistir) await window.BMStore.outboxPut(item);
+  actual.uploadedUrls = Array.isArray(actual.uploadedUrls) ? [...actual.uploadedUrls] : [];
+  while (Array.isArray(actual.photos) && actual.photos.length > 0) {
+    // Releer antes de la siguiente foto para evitar Blobs antiguos tras outboxPut en WebKit.
+    if (persistir && actual.localId != null && typeof window.BMStore?.outboxGet === 'function') {
+      const fresco = await window.BMStore.outboxGet(actual.localId);
+      if (fresco) actual = fresco;
+      if (!Array.isArray(actual.photos) || actual.photos.length === 0) break;
     }
-    throw error;
+
+    const fotoEnMemoria = await leerFotoEnMemoria(actual.photos[0]);
+    let url = '';
+    try {
+      url = await uploadToStorage(fotoEnMemoria.file, actual.bucket, {
+        bytes: fotoEnMemoria.bytes,
+        contentType: fotoEnMemoria.type,
+      });
+    } catch (err) {
+      throw marcarErrorEtapa(err, 'foto');
+    } finally {
+      // Liberar referencias grandes antes de continuar con la siguiente foto.
+      fotoEnMemoria.file = null;
+      fotoEnMemoria.bytes = null;
+    }
+
+    const siguienteEstado = {
+      ...actual,
+      uploadedUrls: [...(actual.uploadedUrls || []), url],
+      photos: actual.photos.slice(1),
+    };
+    if (persistir) {
+      try {
+        await window.BMStore.outboxPut(siguienteEstado);
+      } catch (err) {
+        // No mutar actual si falló el guardado de progreso: se reintentará seguro sin perder ni duplicar.
+        throw marcarErrorEtapa(err, 'progreso');
+      }
+    }
+    actual = siguienteEstado;
+  }
+
+  const payload = { ...actual.payload };
+  if (actual.photoField === 'url_ine') {
+    payload.url_ine = actual.uploadedUrls[0] || payload.url_ine || null;
+  } else {
+    payload.array_urls_fotos = [...(payload.array_urls_fotos || []), ...actual.uploadedUrls];
+  }
+
+  if (!actual.preInsertSnapshot) {
+    const prevRows = await obtenerCoincidencias(actual);
+    actual = {
+      ...actual,
+      knownIds: prevRows.map((r) => r.id),
+      knownMaxId: prevRows.reduce((max, r) => Math.max(max, Number(r.id) || 0), 0),
+      knownTruncated: prevRows.length >= 200,
+      preInsertSnapshot: true,
+    };
+  }
+  actual = { ...actual, insertIntentadoEn: Date.now() };
+  if (persistir) {
+    try {
+      await window.BMStore.outboxPut(actual);
+    } catch (err) {
+      throw marcarErrorEtapa(err, 'progreso');
+    }
+  } else {
+    // Propagar snapshot al objeto original por si guardarRegistro lo manda a la bandeja.
+    Object.assign(item, actual);
+  }
+
+  let insertError = null;
+  try {
+    const { error } = await getSupabase().from(actual.table).insert(payload);
+    insertError = error || null;
+  } catch (err) {
+    insertError = err;
+  }
+  if (insertError) {
+    const wrapped = marcarErrorEtapa(insertError, 'insercion');
+    if (isDefinitiveClientError(wrapped)) {
+      const limpio = {
+        ...actual,
+        insertIntentadoEn: null,
+        preInsertSnapshot: false,
+        knownIds: undefined,
+        knownMaxId: undefined,
+        knownTruncated: undefined,
+      };
+      if (persistir) await window.BMStore.outboxPut(limpio).catch(() => {});
+      else Object.assign(item, limpio);
+    }
+    throw wrapped;
   }
   return { yaExistia: false };
 }
@@ -937,8 +1201,7 @@ async function enviarRegistro(item, { persistir = false, claimedLegacyIds = null
 async function guardarRegistro({ table, payload, files = [], bucket = STORAGE_BUCKET, photoField = 'array_urls_fotos' }) {
   const photos = [];
   for (const file of files) {
-    const compressed = await compressImage(file);
-    photos.push({ blob: compressed, name: compressed.name || file.name || 'foto.jpg' });
+    photos.push(await prepararFotoParaBandeja(file));
   }
   const item = { table, payload, photos, bucket, photoField, uploadedUrls: [] };
 
@@ -955,8 +1218,16 @@ async function guardarRegistro({ table, payload, files = [], bucket = STORAGE_BU
       return { enCola: false };
     } catch (err) {
       if (!isNetworkError(err)) throw err;
-      if (navigator.onLine) marcarEstadoServidor(false);
-      console.warn('Sin conexión con el servidor al guardar; se guarda en el teléfono:', err);
+      // Si el insert ya se intentó y se perdió la respuesta, siempre guardar en la
+      // bandeja con su snapshot previo para conciliar sin duplicar ni perder el pedido.
+      if (item.insertIntentadoEn) {
+        console.warn('Respuesta perdida tras intentar insert; se guarda en bandeja para conciliar:', err);
+      } else {
+        const servidorVivo = await comprobarServidorDisponible();
+        if (servidorVivo) throw err;
+        if (navigator.onLine) marcarEstadoServidor(false);
+        console.warn('Sin conexión con el servidor al guardar; se guarda en el teléfono:', err);
+      }
     }
   }
 
@@ -1030,9 +1301,24 @@ async function sincronizarPendientes({ forzarRecarga = false, manual = false } =
   }
   if (sessionError || !sessionData?.session) {
     if (isNetworkError(sessionError)) {
-      if (navigator.onLine) marcarEstadoServidor(false);
-      updateEstadoConexion();
-      if (manual) mostrarAlertaSinServidor();
+      const servidorVivo = await comprobarServidorDisponible();
+      if (!servidorVivo) {
+        if (navigator.onLine) marcarEstadoServidor(false);
+        updateEstadoConexion();
+        if (manual) {
+          const info = resumirErrorTecnico(sessionError, 'sesion');
+          mostrarAlertaSinServidor({ enviados: 0, pendientes: items.length, detalle: info.linea });
+        }
+        return;
+      }
+      if (manual) {
+        const info = resumirErrorTecnico(sessionError, 'sesion');
+        alert(
+          `Enviados: 0 · Pendientes: ${items.length}\n\n` +
+            'El servidor sí responde, pero no se pudo renovar tu sesión.\n' +
+            `Detalle: ${info.linea}`
+        );
+      }
       return;
     }
     showLoginScreen(`Inicia sesión para enviar ${items.length} registro(s) guardados en el teléfono.`);
@@ -1043,6 +1329,7 @@ async function sincronizarPendientes({ forzarRecarga = false, manual = false } =
   updateEstadoConexion();
   let enviados = 0;
   let cortoPorRed = false;
+  let detalleCorte = '';
   const errores = [];
   const claimedLegacyIds = new Set();
   try {
@@ -1052,16 +1339,32 @@ async function sincronizarPendientes({ forzarRecarga = false, manual = false } =
         await window.BMStore.outboxDelete(item.localId);
         enviados++;
       } catch (err) {
+        const info = resumirErrorTecnico(err);
         if (isNetworkError(err)) {
-          cortoPorRed = true;
-          if (navigator.onLine) marcarEstadoServidor(false);
-          break; // se cortó otra vez: reintentar después
+          const servidorVivo = await comprobarServidorDisponible();
+          if (!servidorVivo) {
+            cortoPorRed = true;
+            detalleCorte = info.linea;
+            if (navigator.onLine) marcarEstadoServidor(false);
+            break; // El servidor de verdad no responde: reintentar después.
+          }
+          // El servidor sí responde: el error pertenece solo a este registro.
+          marcarEstadoServidor(true);
         }
-        console.error('No se pudo enviar registro pendiente:', err, item);
-        item.ultimoError = formatFriendlyError(err, 'Error al enviar');
-        item.intentos = (item.intentos || 0) + 1;
-        await window.BMStore.outboxPut(item);
-        errores.push(item);
+        console.error('No se pudo enviar registro pendiente:', info.linea, err);
+        const existente = (typeof window.BMStore.outboxGet === 'function'
+          ? await window.BMStore.outboxGet(item.localId)
+          : null) || item;
+        const actualizado = {
+          ...existente,
+          ultimoError: info.detalle,
+          ultimaEtapa: info.etapa,
+          ultimoDetalle: info.linea,
+          fotoIlegible: Boolean(err?.fotoIlegible),
+          intentos: (existente.intentos || 0) + 1,
+        };
+        await window.BMStore.outboxPut(actualizado).catch(() => {});
+        errores.push(actualizado);
       }
     }
     if (!cortoPorRed) {
@@ -1073,19 +1376,37 @@ async function sincronizarPendientes({ forzarRecarga = false, manual = false } =
     updateEstadoConexion();
   }
 
+  const faltan = pendientesCount;
   if (!cortoPorRed && (enviados > 0 || forzarRecarga || mostrandoCopiaLocal)) {
     await Promise.all([fetchMovimientos(), fetchAsociados()]);
   }
-  if (enviados > 0) showSuccessToast(`${enviados} registro(s) enviados`, { icon: 'cloud_done' });
-  if (cortoPorRed && manual) {
-    if (navigator.onLine) mostrarAlertaSinServidor();
-    else showSuccessToast('Se perdió el internet. Tus registros siguen guardados.', { icon: 'wifi_off', duration: 3500 });
+  if (enviados > 0 && !cortoPorRed && errores.length === 0) {
+    showSuccessToast(`${enviados} registro(s) enviados`, { icon: 'cloud_done' });
   }
-  if (errores.length > 0) {
+  if (cortoPorRed && manual) {
+    if (navigator.onLine) {
+      mostrarAlertaSinServidor({ enviados, pendientes: faltan, detalle: detalleCorte });
+    } else {
+      alert(
+        `Enviados: ${enviados} · Pendientes: ${faltan}\n\n` +
+          'Se perdió la conexión a internet. Tus registros siguen guardados en el teléfono.' +
+          (detalleCorte ? `\nDetalle: ${detalleCorte}` : '')
+      );
+    }
+  }
+  if (errores.length > 0 && (manual || enviados === 0 || errores.some((e) => e.fotoIlegible))) {
+    const primero = errores[0];
+    const tieneIlegible = errores.some((e) => e.fotoIlegible);
+    const nota = tieneIlegible
+      ? 'Una foto guardada no se pudo leer. No se borró ni se envió sin ella; usa "Resolver" en el registro para decidir si omitirla o descartarlo. Los demás registros sí continuaron.'
+      : 'Los demás registros sí continuaron. Estos siguen guardados en el teléfono.';
     alert(
-      `${errores.length} registro(s) no se pudieron enviar y siguen guardados en el teléfono.\n\n` +
-        `Motivo: ${errores[0].ultimoError}\n\nSe volverá a intentar automáticamente.`
+      `Enviados: ${enviados} · Pendientes: ${faltan}\n\n` +
+        `${errores.length} registro(s) tuvieron un error.\n${nota}\n\n` +
+        `Detalle: ${primero.ultimoDetalle || primero.ultimoError}`
     );
+  } else if (enviados > 0 && errores.length > 0) {
+    showSuccessToast(`${enviados} enviados · ${faltan} pendientes`, { icon: 'cloud_upload', duration: 4000 });
   }
 }
 
@@ -1104,8 +1425,9 @@ function getOutboxBlobUrls(item) {
   if (!photos.length) return [];
   const urls = [];
   photos.forEach((foto) => {
-    if (foto?.blob instanceof Blob) {
-      urls.push(URL.createObjectURL(foto.blob));
+    const vistaBlob = crearBlobParaVistaFoto(foto);
+    if (vistaBlob) {
+      urls.push(URL.createObjectURL(vistaBlob));
     }
   });
   if (urls.length) {
@@ -1116,7 +1438,7 @@ function getOutboxBlobUrls(item) {
 
 // Registros en cola convertidos al formato de la tabla, para que cuenten en
 // saldos y listas mientras se envían. Usan id negativo para distinguirlos.
-// Incluye también las fotos locales (Blob) para que se vean antes de subir.
+// Incluye también las fotos locales (Blob o ArrayBuffer) para que se vean antes de subir.
 function pendientesComoFilas(items, table) {
   revokeOutboxPhotoUrls(table);
   return items
@@ -1135,6 +1457,8 @@ function pendientesComoFilas(items, table) {
           _fotosPendientes: (it.photos || []).length,
           _fotosLocales: blobUrls,
           _error: it.ultimoError || null,
+          _errorDetalle: it.ultimoDetalle || it.ultimoError || null,
+          _fotoIlegible: Boolean(it.fotoIlegible),
         };
       }
       const urlsBase = Array.isArray(it.payload.array_urls_fotos) ? it.payload.array_urls_fotos : [];
@@ -1147,6 +1471,8 @@ function pendientesComoFilas(items, table) {
         _fotosPendientes: (it.photos || []).length,
         _fotosLocales: blobUrls,
         _error: it.ultimoError || null,
+        _errorDetalle: it.ultimoDetalle || it.ultimoError || null,
+        _fotoIlegible: Boolean(it.fotoIlegible),
       };
     })
     .reverse();
@@ -1174,6 +1500,36 @@ async function rebuildDatosConPendientes({ podarIne = true } = {}) {
   updateCharts();
   renderGamificacion();
   renderAsociados();
+}
+
+async function resolverFotoIlegible(idNegativo) {
+  const localId = -idNegativo;
+  const item = typeof window.BMStore?.outboxGet === 'function'
+    ? await window.BMStore.outboxGet(localId)
+    : ((await window.BMStore?.outboxList()) || []).find((it) => it.localId === localId);
+  if (!item) return;
+
+  const detalle = item.ultimoDetalle || item.ultimoError || 'No se pudo leer la foto.';
+  const omitir = confirm(
+    'No se pudo leer una foto guardada en el teléfono.\n\n' +
+      `Detalle: ${detalle}\n\n` +
+      'Aceptar = omitir SOLO esa foto ilegible y enviar el registro.\n' +
+      'Cancelar = mantener el registro y la foto tal como están.'
+  );
+  if (!omitir) return;
+
+  const actualizado = {
+    ...item,
+    photos: Array.isArray(item.photos) ? item.photos.slice(1) : [],
+    fotoIlegible: false,
+    ultimoError: null,
+    ultimaEtapa: null,
+    ultimoDetalle: null,
+  };
+  await window.BMStore.outboxPut(actualizado);
+  await rebuildDatosConPendientes();
+  updateEstadoConexion();
+  await sincronizarPendientes({ manual: true });
 }
 
 async function descartarPendiente(idNegativo) {
@@ -1274,8 +1630,11 @@ async function compressImage(file) {
   });
 }
 
-function generateFileName(originalName) {
-  const ext = originalName.split('.').pop() || 'jpg';
+function generateFileName(originalName, mimeType = '') {
+  const raw = String(originalName || '');
+  const ext = raw.includes('.')
+    ? raw.split('.').pop().replace(/[^a-z0-9]/gi, '').toLowerCase() || extensionDesdeMime(mimeType)
+    : extensionDesdeMime(mimeType);
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}.${ext}`;
 }
 
@@ -1472,20 +1831,23 @@ function showSuccessToast(message = 'Guardado', options = {}) {
   }, duration);
 }
 
-async function uploadToStorage(file, bucket = STORAGE_BUCKET) {
-  const fileName = generateFileName(file.name);
+async function uploadToStorage(file, bucket = STORAGE_BUCKET, { bytes = null, contentType = '' } = {}) {
+  const mime = contentType || file?.type || 'image/jpeg';
+  const fileName = generateFileName(file?.name, mime);
   const { error } = await getSupabase().storage.from(bucket).upload(fileName, file, {
     cacheControl: '3600',
     upsert: false,
+    contentType: mime,
   });
   if (error) throw error;
 
   const { data } = getSupabase().storage.from(bucket).getPublicUrl(fileName);
+  const cacheBlob = bytes ? new Blob([bytes], { type: mime }) : file;
   if (bucket === INE_BUCKET) {
     // Mantener solo en memoria para mostrarla sin volver a descargar ni persistirla.
-    guardarIneEnMemoria(data.publicUrl, file);
+    guardarIneEnMemoria(data.publicUrl, cacheBlob);
   } else {
-    await guardarFotoEnCache(data.publicUrl, file, bucket);
+    await guardarFotoEnCache(data.publicUrl, cacheBlob, bucket);
   }
   return data.publicUrl;
 }
@@ -3637,6 +3999,13 @@ function setupEditDelegation(containerId, type) {
       return;
     }
 
+    const resolverBtn = event.target.closest('.btn-resolver-foto-pendiente');
+    if (resolverBtn) {
+      const id = Number(resolverBtn.dataset.id);
+      if (id < 0) await resolverFotoIlegible(id);
+      return;
+    }
+
     const descartarBtn = event.target.closest('.btn-descartar-pendiente');
     if (descartarBtn) {
       const id = Number(descartarBtn.dataset.id);
@@ -3900,12 +4269,17 @@ function groupByCliente(movimientos) {
 
 function pendienteBadgeHtml(row) {
   const fotos = row._fotosPendientes ? ` · ${row._fotosPendientes} foto(s)` : '';
-  const titulo = row._error ? `No se pudo enviar: ${row._error}` : 'Guardado en el teléfono, se enviará al volver el internet';
+  const titulo = row._errorDetalle || (row._error ? `No se pudo enviar: ${row._error}` : 'Guardado en el teléfono, se enviará al volver el internet');
+  const label = row._fotoIlegible ? 'Foto ilegible' : `Por enviar${fotos}`;
+  const resolverBtn = row._fotoIlegible
+    ? `<button type="button" class="btn-editar btn-resolver-foto-pendiente" data-id="${row.id}" title="Resolver foto ilegible">Resolver</button>`
+    : '';
   return `
     <span class="inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-bold whitespace-nowrap" style="background:${row._error ? '#FEE2E2' : '#FEF3C7'};color:${row._error ? '#991B1B' : '#92400E'};" title="${escapeHtml(titulo)}">
       <span class="material-symbols-outlined text-[0.875rem]">${row._error ? 'error' : 'schedule'}</span>
-      Por enviar${escapeHtml(fotos)}
+      ${escapeHtml(label)}
     </span>
+    ${resolverBtn}
     <button type="button" class="btn-eliminar btn-descartar-pendiente" data-id="${row.id}" title="Descartar registro no enviado" aria-label="Descartar registro no enviado">
       <span class="material-symbols-outlined text-[0.875rem]">delete</span>
     </button>`;
@@ -3982,6 +4356,7 @@ function renderMovimientoItem(mov) {
           </button>`}
         </div>
       </div>
+      ${mov._pendiente && mov._errorDetalle ? `<p class="text-[0.75rem] font-semibold mt-1 px-2 py-1 rounded-lg break-words" style="background:#FEE2E2;color:#991B1B;">${escapeHtml(mov._errorDetalle)}</p>` : ''}
       ${fotosHtml}
     </div>
   `;
@@ -4833,6 +5208,7 @@ function renderAsociados() {
                   : ''
               }
               <p class="text-[0.75rem] text-outline mt-1">${formatFecha(asociado.created_at)}</p>
+              ${asociado._pendiente && asociado._errorDetalle ? `<p class="text-[0.75rem] font-semibold mt-1 px-2 py-1 rounded-lg break-words" style="background:#FEE2E2;color:#991B1B;">${escapeHtml(asociado._errorDetalle)}</p>` : ''}
             </div>
             <div class="flex items-center gap-2 shrink-0">
               ${asociado._pendiente ? pendienteBadgeHtml(asociado) : `
