@@ -76,6 +76,7 @@ function actualizarAvisoPendientesLogin() {
 function showLoginScreen(errorMessage = '', showRetry = false) {
   isAdminAuthenticated = false;
   isAuthenticating = false;
+  limpiarIneCacheMemoria();
   const pantallaLogin = document.getElementById('pantalla-login');
   if (pantallaLogin) pantallaLogin.classList.remove('hidden');
 
@@ -424,12 +425,119 @@ const SUPABASE_AUTH_KEY = 'bm-admin-auth';
 // Debe coincidir con FOTOS_CACHE en sw.js
 const FOTOS_CACHE_NAME = 'bettermancera-fotos-v1';
 const MAX_FOTOS_CACHE = 400;
+const INE_BUCKET = 'ine_fotos';
+const INE_PATH_RE = /\/storage\/v1\/object\/(?:(?:public|authenticated|sign)\/)?ine_fotos\/([^?#]+)/;
 let mostrandoCopiaLocal = false;
 let copiaLocalGuardadaEn = null;
 let servidorInaccesible = false;
 let pendientesCount = 0;
 let sincronizando = false;
 let outboxPhotoUrls = new Map();
+// Fotos de INE descargadas con sesión de admin (solo en memoria, nunca en caché persistente).
+const ineObjectUrls = new Map();
+const ineInFlight = new Map();
+let visorCargaToken = 0;
+
+function esUrlIne(url) {
+  return typeof url === 'string' && INE_PATH_RE.test(url);
+}
+
+function extraerRutaIne(url) {
+  if (typeof url !== 'string') return null;
+  const match = url.match(INE_PATH_RE);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function revocarIneObjectUrl(url) {
+  const entry = ineObjectUrls.get(url);
+  if (!entry) return;
+  try { URL.revokeObjectURL(entry.objectUrl); } catch {}
+  ineObjectUrls.delete(url);
+}
+
+function limpiarIneCacheMemoria() {
+  for (const url of Array.from(ineObjectUrls.keys())) {
+    revocarIneObjectUrl(url);
+  }
+  ineInFlight.clear();
+}
+
+function podarIneCacheMemoria() {
+  const activas = new Set();
+  asociadosData.forEach((a) => {
+    if (a?.url_ine && esUrlIne(a.url_ine)) activas.add(a.url_ine);
+  });
+  if (visorFotoEstado?.url && esUrlIne(visorFotoEstado.url)) {
+    activas.add(visorFotoEstado.url);
+  }
+  for (const url of Array.from(ineObjectUrls.keys())) {
+    if (!activas.has(url)) revocarIneObjectUrl(url);
+  }
+}
+
+function guardarIneEnMemoria(url, blob) {
+  if (!url || !(blob instanceof Blob) || !esUrlIne(url)) return null;
+  revocarIneObjectUrl(url);
+  const entry = { objectUrl: URL.createObjectURL(blob), blob };
+  ineObjectUrls.set(url, entry);
+  return entry;
+}
+
+async function obtenerIneObjectUrl(rawUrl, { forzar = false } = {}) {
+  if (!rawUrl) throw new Error('URL de INE vacía');
+  if (String(rawUrl).startsWith('blob:')) {
+    return { objectUrl: rawUrl, blob: null, local: true };
+  }
+  const ruta = extraerRutaIne(rawUrl);
+  if (!ruta) throw new Error('Ruta de INE inválida');
+
+  if (!forzar && ineObjectUrls.has(rawUrl)) {
+    return ineObjectUrls.get(rawUrl);
+  }
+  if (!forzar && ineInFlight.has(rawUrl)) {
+    return ineInFlight.get(rawUrl);
+  }
+  if (!navigator.onLine) {
+    const err = new Error('Sin conexión a internet');
+    err.name = 'NetworkError';
+    throw err;
+  }
+
+  const promesa = (async () => {
+    const { data: sessionData, error: sessionError } = await getSupabase().auth.getSession();
+    if (sessionError) {
+      if (isNetworkError(sessionError) && navigator.onLine) marcarEstadoServidor(false);
+      throw sessionError;
+    }
+    if (!sessionData?.session) {
+      const err = new Error('Sesión vencida');
+      err.status = 401;
+      throw err;
+    }
+
+    const { data: blob, error } = await getSupabase().storage.from(INE_BUCKET).download(ruta);
+    if (error) {
+      if (isNetworkError(error) && navigator.onLine) marcarEstadoServidor(false);
+      throw error;
+    }
+    if (!(blob instanceof Blob) || blob.size === 0) {
+      throw new Error('Archivo de INE vacío');
+    }
+    return guardarIneEnMemoria(rawUrl, blob);
+  })();
+
+  ineInFlight.set(rawUrl, promesa);
+  try {
+    return await promesa;
+  } finally {
+    ineInFlight.delete(rawUrl);
+  }
+}
 
 function getEstadoConexion() {
   if (!navigator.onLine) return 'sin_internet';
@@ -508,6 +616,7 @@ async function borrarDatosLocales({ limpiarPendientes = false, esperadosPendient
     /* noop */
   }
   revokeOutboxPhotoUrls();
+  limpiarIneCacheMemoria();
   movimientosServidor = [];
   asociadosServidor = [];
   await window.BMStore?.cacheClear();
@@ -664,8 +773,10 @@ function blobToFile(blob, name) {
   return new File([blob], name || `foto-${Date.now()}.jpg`, { type: blob.type || 'image/jpeg' });
 }
 
-async function guardarFotoEnCache(url, blob) {
+async function guardarFotoEnCache(url, blob, bucket = STORAGE_BUCKET) {
   if (!('caches' in window) || !url || !blob) return;
+  // Las fotos de INE son privadas: nunca guardarlas en caché persistente.
+  if (bucket === INE_BUCKET || esUrlIne(url)) return;
   try {
     const cache = await caches.open(FOTOS_CACHE_NAME);
     const response = new Response(blob, {
@@ -958,7 +1069,7 @@ async function sincronizarPendientes({ forzarRecarga = false, manual = false } =
     }
   } finally {
     sincronizando = false;
-    await rebuildDatosConPendientes();
+    await rebuildDatosConPendientes({ podarIne: cortoPorRed });
     updateEstadoConexion();
   }
 
@@ -1045,14 +1156,16 @@ async function rebuildAsociadosConPendientes(items = null) {
   const lista = items || (await window.BMStore?.outboxList()) || [];
   pendientesCount = lista.length;
   asociadosData = [...pendientesComoFilas(lista, 'asociados'), ...asociadosServidor];
+  podarIneCacheMemoria();
   renderAsociados();
 }
 
-async function rebuildDatosConPendientes() {
+async function rebuildDatosConPendientes({ podarIne = true } = {}) {
   const items = (await window.BMStore?.outboxList()) || [];
   pendientesCount = items.length;
   movimientosData = [...pendientesComoFilas(items, 'movimientos'), ...movimientosServidor];
   asociadosData = [...pendientesComoFilas(items, 'asociados'), ...asociadosServidor];
+  if (podarIne) podarIneCacheMemoria();
   invalidateClientesCache();
   refreshClienteDatalist();
   renderClientes();
@@ -1368,39 +1481,56 @@ async function uploadToStorage(file, bucket = STORAGE_BUCKET) {
   if (error) throw error;
 
   const { data } = getSupabase().storage.from(bucket).getPublicUrl(fileName);
-  await guardarFotoEnCache(data.publicUrl, file);
+  if (bucket === INE_BUCKET) {
+    // Mantener solo en memoria para mostrarla sin volver a descargar ni persistirla.
+    guardarIneEnMemoria(data.publicUrl, file);
+  } else {
+    await guardarFotoEnCache(data.publicUrl, file, bucket);
+  }
   return data.publicUrl;
+}
+
+function dispararDescargaUrl(href, filename, { revocarDespues = false } = {}) {
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename || 'foto.jpg';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  if (revocarDespues) {
+    // Dar tiempo a iOS Safari para iniciar la descarga antes de revocar la URL.
+    setTimeout(() => {
+      try { URL.revokeObjectURL(href); } catch {}
+    }, 1500);
+  }
 }
 
 async function downloadImage(url, filename) {
   if (!url) return;
   try {
     if (String(url).startsWith('blob:')) {
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename || 'foto.jpg';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      dispararDescargaUrl(url, filename);
+      return;
+    }
+    if (esUrlIne(url)) {
+      const entry = await obtenerIneObjectUrl(url);
+      dispararDescargaUrl(entry.objectUrl, filename);
       return;
     }
     const response = await fetch(url);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
     const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = objectUrl;
-    link.download = filename || 'foto.jpg';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    // Dar tiempo a iOS Safari para iniciar la descarga antes de revocar la URL.
-    setTimeout(() => {
-      try { URL.revokeObjectURL(objectUrl); } catch {}
-    }, 1500);
+    dispararDescargaUrl(objectUrl, filename, { revocarDespues: true });
   } catch (err) {
     console.warn('No se pudo descargar la imagen:', url, err);
-    showSuccessToast('No se pudo descargar la foto: no está en caché ni responde el servidor.', {
+    const status = Number(err?.status || err?.statusCode || 0);
+    const msg = esUrlIne(url) && (status === 401 || status === 403 || /sesi[oó]n/i.test(String(err?.message || '')))
+      ? 'No se pudo descargar la INE: tu sesión venció, inicia sesión de nuevo.'
+      : esUrlIne(url)
+        ? 'No se pudo descargar la foto de INE: revisa tu conexión o vuelve a intentar.'
+        : 'No se pudo descargar la foto: no está en caché ni responde el servidor.';
+    showSuccessToast(msg, {
       icon: 'cloud_off',
       duration: 4000,
     });
@@ -1424,17 +1554,36 @@ function setVisorFotoVista(estado) {
   }
 }
 
-function cargarImagenVisor(url) {
+async function cargarImagenVisor(url, { forzar = false } = {}) {
   const img = document.getElementById('visor-foto-img');
   if (!img || !url) {
     setVisorFotoVista('error');
     return;
   }
+  const token = ++visorCargaToken;
   setVisorFotoVista('cargando');
   img.dataset.fotoSrc = url;
   img.dataset.fotoFailed = '';
+  const esPrivada = !visorFotoEstado.pendiente && esUrlIne(url);
+  img.dataset.fotoPrivada = esPrivada ? '1' : '';
   img.removeAttribute('src');
+
+  if (esPrivada) {
+    try {
+      const entry = await obtenerIneObjectUrl(url, { forzar });
+      if (token !== visorCargaToken) return;
+      img.src = entry.objectUrl;
+    } catch (err) {
+      if (token !== visorCargaToken) return;
+      console.warn('No se pudo cargar la foto de INE en el visor:', err);
+      img.dataset.fotoFailed = '1';
+      setVisorFotoVista('error');
+    }
+    return;
+  }
+
   requestAnimationFrame(() => {
+    if (token !== visorCargaToken) return;
     img.src = url;
   });
 }
@@ -1459,12 +1608,14 @@ function cerrarVisorFoto() {
   const modal = document.getElementById('modal-visor-foto');
   const img = document.getElementById('visor-foto-img');
   if (!modal) return;
+  visorCargaToken++;
   modal.classList.add('hidden');
   modal.classList.remove('flex');
   if (img) {
     img.removeAttribute('src');
     img.dataset.fotoSrc = '';
     img.dataset.fotoFailed = '';
+    img.dataset.fotoPrivada = '';
   }
   if (document.getElementById('modal-editar')?.classList.contains('hidden')) {
     document.body.style.overflow = '';
@@ -1483,7 +1634,7 @@ function initVisorFoto() {
     downloadImage(visorFotoEstado.url, visorFotoEstado.filename);
   });
   document.getElementById('visor-foto-error')?.addEventListener('click', () => {
-    if (visorFotoEstado.url) cargarImagenVisor(visorFotoEstado.url);
+    if (visorFotoEstado.url) cargarImagenVisor(visorFotoEstado.url, { forzar: true });
   });
   modal.addEventListener('click', (event) => {
     if (event.target === modal) cerrarVisorFoto();
@@ -1528,18 +1679,31 @@ function renderFotoThumbHtml({ url, alt, filename, titulo, wrapClass = 'w-12 h-1
   const safeAlt = escapeHtml(alt || 'Foto');
   const safeFilename = escapeHtml(filename || 'foto.jpg');
   const safeTitulo = escapeHtml(titulo || alt || 'Foto');
+  const esPrivada = !pendiente && esUrlIne(url);
+  const ineEnMemoria = esPrivada ? ineObjectUrls.get(url) : null;
+  const imgSrcAttr = esPrivada
+    ? (ineEnMemoria ? `src="${escapeHtml(ineEnMemoria.objectUrl)}" ` : '')
+    : `src="${safeUrl}" `;
+  const imgHiddenClass = esPrivada && !ineEnMemoria ? 'hidden ' : '';
+  const lazyAttr = pendiente || esPrivada ? '' : 'loading="lazy" ';
+  const privadaAttr = esPrivada ? 'data-foto-privada="1" ' : '';
+
   const fallbackContent = compact
     ? `<span class="material-symbols-outlined text-[1rem]" style="color:#9A3412;">cloud_off</span><span class="font-bold leading-tight" style="color:#9A3412;font-size:0.5625rem;">Reintentar</span>`
     : `<span class="material-symbols-outlined text-[1.5rem]" style="color:#9A3412;">cloud_off</span><span class="text-xs font-semibold px-2 text-center" style="color:#9A3412;">Foto no disponible, toca para reintentar</span>`;
   const pendingBadge = pendiente
     ? `<span class="absolute px-1 rounded font-bold" style="bottom:2px;right:2px;font-size:0.5625rem;background:#FEF3C7;color:#92400E;">Local</span>`
     : '';
+  const loadingOverlay = esPrivada && !ineEnMemoria
+    ? `<div class="foto-cargando absolute inset-0 w-full h-full flex items-center justify-center" style="background: #F3F4F6;"><span class="material-symbols-outlined text-[1.5rem] animate-spin text-[#00B2E3]">progress_activity</span></div>`
+    : '';
 
   return `
     <div class="foto-thumb-wrap relative overflow-hidden ${wrapClass}" style="background: #F3F4F6;">
       <button type="button" class="btn-ver-foto block w-full h-full p-0 border-0 cursor-pointer" style="background: transparent;" data-url="${safeUrl}" data-filename="${safeFilename}" data-titulo="${safeTitulo}" data-pendiente="${pendiente ? '1' : '0'}" aria-label="Ver ${safeAlt}">
-        <img class="w-full h-full object-cover" src="${safeUrl}" alt="${safeAlt}" ${pendiente ? '' : 'loading="lazy" '}data-foto-img="1" data-foto-src="${safeUrl}">
+        <img class="${imgHiddenClass}w-full h-full object-cover" ${imgSrcAttr}alt="${safeAlt}" ${lazyAttr}data-foto-img="1" data-foto-src="${safeUrl}" ${privadaAttr}>
       </button>
+      ${loadingOverlay}
       <button type="button" class="foto-fallback btn-reintentar-foto hidden absolute inset-0 w-full h-full flex-col items-center justify-center gap-0.5 p-1 border-0 cursor-pointer text-center" style="background: #FFEDD5;" title="Foto no disponible, toca para reintentar" aria-label="Foto no disponible, toca para reintentar">
         ${fallbackContent}
       </button>
@@ -1548,9 +1712,51 @@ function renderFotoThumbHtml({ url, alt, filename, titulo, wrapClass = 'w-12 h-1
   `;
 }
 
+function setCargandoFoto(img, cargando) {
+  const wrap = img?.closest('.foto-thumb-wrap');
+  const loader = wrap?.querySelector('.foto-cargando');
+  if (!loader) return;
+  loader.classList.toggle('hidden', !cargando);
+  loader.classList.toggle('flex', cargando);
+}
+
+async function cargarFotoIneElemento(img, { forzar = false } = {}) {
+  if (!img || img.dataset.fotoPrivada !== '1') return;
+  const rawUrl = img.dataset.fotoSrc;
+  if (!rawUrl) return;
+  if (!forzar && img.getAttribute('src') && img.dataset.fotoFailed !== '1') return;
+
+  ocultarFallbackFoto(img);
+  setCargandoFoto(img, true);
+  img.classList.add('hidden');
+  img.removeAttribute('src');
+  try {
+    const entry = await obtenerIneObjectUrl(rawUrl, { forzar });
+    if (!img.isConnected || img.dataset.fotoSrc !== rawUrl) return;
+    setCargandoFoto(img, false);
+    img.classList.remove('hidden');
+    img.src = entry.objectUrl;
+  } catch (err) {
+    if (!img.isConnected || img.dataset.fotoSrc !== rawUrl) return;
+    console.warn('No se pudo cargar la foto de INE:', err);
+    setCargandoFoto(img, false);
+    activarFallbackFoto(img);
+  }
+}
+
+function cargarFotosIneVisibles(root = document) {
+  if (!root) return;
+  root.querySelectorAll('img[data-foto-privada="1"]').forEach((img) => {
+    if (!img.getAttribute('src') && img.dataset.fotoFailed !== '1') {
+      cargarFotoIneElemento(img);
+    }
+  });
+}
+
 function activarFallbackFoto(img) {
   if (!img || img.dataset.fotoFailed === '1') return;
   img.dataset.fotoFailed = '1';
+  setCargandoFoto(img, false);
   const wrap = img.closest('.foto-thumb-wrap');
   const openBtn = img.closest('.btn-ver-foto');
   const fallback = wrap?.querySelector('.foto-fallback');
@@ -1576,6 +1782,10 @@ function ocultarFallbackFoto(img) {
 
 function reintentarFotoElemento(img) {
   if (!img) return;
+  if (img.dataset.fotoPrivada === '1') {
+    cargarFotoIneElemento(img, { forzar: true });
+    return;
+  }
   const src = img.dataset.fotoSrc || img.getAttribute('src');
   if (!src) return;
   ocultarFallbackFoto(img);
@@ -1592,7 +1802,7 @@ function reintentarFotosFallidas() {
   const visorModal = document.getElementById('modal-visor-foto');
   const visorImg = document.getElementById('visor-foto-img');
   if (visorModal && !visorModal.classList.contains('hidden') && visorImg?.dataset.fotoFailed === '1' && visorFotoEstado.url) {
-    cargarImagenVisor(visorFotoEstado.url);
+    cargarImagenVisor(visorFotoEstado.url, { forzar: true });
   }
 }
 
@@ -3334,6 +3544,7 @@ function openEditAsociado(id) {
 
   openModal('Editar asociado', bodyHtml, () => saveEditAsociado(id));
   setupDropzone('dropzone-edit-ine', 'edit-foto-ine', 'preview-modal');
+  cargarFotosIneVisibles(document.getElementById('modal-editar-body'));
 }
 
 async function saveEditAsociado(id) {
@@ -3577,6 +3788,8 @@ function initNavigation() {
           chartDonaInstance?.resize();
         } catch {}
       });
+    } else if (targetId === 'vista-altas') {
+      cargarFotosIneVisibles(document.getElementById('historial-altas'));
     }
   }
 
@@ -4656,6 +4869,10 @@ function renderAsociados() {
       `;
     })
     .join('');
+
+  if (document.getElementById('vista-altas')?.classList.contains('active')) {
+    cargarFotosIneVisibles(container);
+  }
 }
 
 async function fetchAsociados() {
