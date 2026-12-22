@@ -1,6 +1,6 @@
 // Service Worker: permite abrir y usar el panel sin internet.
 // Sube CACHE_VERSION cada vez que cambies la lista APP_SHELL o archivos de vendor/.
-const CACHE_VERSION = 'v8';
+const CACHE_VERSION = 'v9';
 const SHELL_CACHE = `bettermancera-shell-${CACHE_VERSION}`;
 // Debe coincidir con FOTOS_CACHE_NAME en app.js (no borrar al actualizar SHELL_CACHE).
 const FOTOS_CACHE = 'bettermancera-fotos-v1';
@@ -34,6 +34,26 @@ const APP_SHELL = [
 const INMUTABLES = /\/(vendor|icons)\//;
 // Fotos públicas de Supabase Storage: nombre único por archivo, no cambian.
 const FOTO_PUBLICA = /\/storage\/v1\/object\/public\//;
+// Fotos privadas de INE: nunca deben guardarse en caché persistente.
+const INE_FOTOS_PATH = /\/storage\/v1\/object\/(?:(?:public|authenticated|sign)\/)?ine_fotos\//;
+
+function esUrlIne(urlStr) {
+  try {
+    return INE_FOTOS_PATH.test(new URL(urlStr).pathname);
+  } catch {
+    return INE_FOTOS_PATH.test(String(urlStr || ''));
+  }
+}
+
+async function limpiarIneDeCacheFotos() {
+  const cache = await caches.open(FOTOS_CACHE);
+  const keys = await cache.keys();
+  await Promise.all(
+    keys
+      .filter((req) => esUrlIne(req.url))
+      .map((req) => cache.delete(req))
+  );
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -55,16 +75,20 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((key) => key.startsWith('bettermancera-') && key !== SHELL_CACHE && key !== FOTOS_CACHE)
-            .map((key) => caches.delete(key))
-        )
-      )
-      .then(() => self.clients.claim())
+    Promise.all([
+      caches
+        .keys()
+        .then((keys) =>
+          Promise.all(
+            keys
+              .filter((key) => key.startsWith('bettermancera-') && key !== SHELL_CACHE && key !== FOTOS_CACHE)
+              .map((key) => caches.delete(key))
+          )
+        ),
+      // Al actualizar, elimina SOLO las entradas de ine_fotos de FOTOS_CACHE
+      // sin tocar movimientos_fotos ni ninguna otra caché.
+      limpiarIneDeCacheFotos().catch(() => {}),
+    ]).then(() => self.clients.claim())
   );
 });
 
@@ -133,6 +157,7 @@ async function recortarCacheFotos(cache) {
 // Si la red/DNS falla no se reintenta a ciegas: devuelve Response.error() para
 // que la UI muestre el marcador de foto no disponible de inmediato.
 async function fotoCachePrimero(request) {
+  if (esUrlIne(request.url)) return fetch(request);
   const cache = await caches.open(FOTOS_CACHE);
   const cached = await cache.match(request.url);
   if (cached) return cached;
@@ -158,6 +183,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
 
   if (url.origin !== self.location.origin) {
+    if (INE_FOTOS_PATH.test(url.pathname)) return;
     if (FOTO_PUBLICA.test(url.pathname)) event.respondWith(fotoCachePrimero(request));
     // API, auth y demás: siempre red (los datos los guarda app.js en IndexedDB).
     return;
